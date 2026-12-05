@@ -61,6 +61,9 @@ def sfx_dirs(cfg):
     return ";".join(p for p in (cfg.get("sfx", ""), cfg.get("sfx2", "")) if p.strip())
 
 
+POOL_ITEMS = {}  # file path -> Resolve media pool item, so edits reuse the already-linked media
+
+
 def _clip_path(item):
     mpi = item.GetMediaPoolItem() if hasattr(item, "GetMediaPoolItem") else item
     return (mpi.GetClipProperty("File Path") or "") if mpi else ""
@@ -102,10 +105,12 @@ def resolve_footage(text):
             raise ValueError("No media pool bin named '%s'" % what)
         items = _folder_clips(found[0], True)
     paths = []
+    POOL_ITEMS.clear()
     for i in items:
         path = _clip_path(i)
         if path and os.path.isfile(path) and path not in paths:
             paths.append(path)
+            POOL_ITEMS[path] = i.GetMediaPoolItem() if hasattr(i, "GetMediaPoolItem") else i
     if not paths:
         raise ValueError("No usable clips found for '%s' (need clips backed by files)" % text)
     return ";".join(paths)
@@ -134,6 +139,7 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     seed = random.randrange(1, 99999)
     out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
     footage = cfg["footage"]
+    POOL_ITEMS.clear()
     if footage.lower().startswith("resolve:"):
         footage = resolve_footage(footage)
     if os.path.isfile(footage):
@@ -162,7 +168,8 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     if dry:
         return seed, "preview only"
     base = os.path.join(out, "kinetic_edit")
-    return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), song or None, sfx_dirs(cfg) or None)
+    return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), song or None, sfx_dirs(cfg) or None,
+                                                 pool_items=dict(POOL_ITEMS))
 
 
 def main():

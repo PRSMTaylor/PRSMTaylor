@@ -89,7 +89,51 @@ def import_sfx_bin(pool, tl, bed=None, sfx_dir=None, limit=300):
     return len(items)
 
 
-def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
+def put_marker(timeline, frame, color, name, note, dur):
+    """Timeline marker frames are relative to the timeline start. Resolve allows one marker per frame,
+    so nudge forward when the frame is taken."""
+    for off in range(0, 8):
+        if timeline.AddMarker(frame + off, color, name, note, max(1, dur), "kinetic"):
+            return True
+    return False
+
+
+def build_from_pool(project, pool, tl, name, pool_items):
+    """Build the timeline straight from media pool clips (they stay linked; speed ramps are not applied)."""
+    paths = [s.path for s in tl.sources]
+    if not pool_items or any(p not in pool_items for p in paths):
+        return None
+    timeline = pool.CreateEmptyTimeline(name)
+    if not timeline:
+        return None
+    project.SetCurrentTimeline(timeline)
+    for key, val in (("useCustomSettings", "1"), ("timelineFrameRate", str(tl.fps)),
+                     ("timelineResolutionWidth", str(tl.width)), ("timelineResolutionHeight", str(tl.height))):
+        try:
+            timeline.SetSetting(key, val)
+        except Exception:
+            pass
+    start = timeline.GetStartFrame()
+    infos = []
+    for c in tl.clips:
+        src = tl.sources[c.source]
+        mpi = pool_items[src.path]
+        try:
+            sfps = float(mpi.GetClipProperty("FPS") or 0) or tl.fps
+        except (TypeError, ValueError):
+            sfps = tl.fps
+        sf = int(round(c.src_in * sfps / tl.fps))
+        n = max(1, int(round(c.rec_dur * sfps / tl.fps)))
+        infos.append({"mediaPoolItem": mpi, "startFrame": sf, "endFrame": sf + n - 1,
+                      "recordFrame": start + c.rec_in, "trackIndex": 1, "mediaType": 1})
+    placed = pool.AppendToTimeline(infos)
+    if not placed:
+        return None
+    print("Built timeline from media pool: %d of %d clips (linked media; speed ramps skipped)" % (len(placed), len(infos)))
+    return timeline
+
+
+def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None):
     tl = Timeline.load(json_path)
     xml_path = xml_path or os.path.splitext(json_path)[0] + ".fcpxml"
     r = get_resolve()
@@ -104,7 +148,12 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
         n += 1
     stem = os.path.splitext(xml_path)[0]
     timeline = None
-    for cand in (xml_path, stem + "_lite1.fcpxml", stem + "_lite0.fcpxml"):
+    try:
+        timeline = build_from_pool(project, pool, tl, name, pool_items)
+    except Exception as e:
+        print("Direct media pool build failed (%s), falling back to FCPXML" % e)
+        timeline = None
+    for cand in () if timeline else (xml_path, stem + "_lite1.fcpxml", stem + "_lite0.fcpxml"):
         if os.path.isfile(cand):
             timeline = pool.ImportTimelineFromFile(os.path.abspath(cand), {"timelineName": name})
             if timeline:
@@ -137,9 +186,10 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
         print("SFX bin failed:", e)
     if tl.sfx_clips:
         print("SFX placed: %d of %d" % (n_sfx, len(tl.sfx_clips)))
-    for m in tl.markers:
-        timeline.AddMarker(start + m.frame, MARKER_COLORS.get(m.name, "Blue"), "SFX " + m.name,
-                           "auto-placed by kinetic-editor", max(1, m.dur), "kinetic")
+    placed_markers = sum(1 for m in tl.markers
+                         if put_marker(timeline, m.frame, MARKER_COLORS.get(m.name, "Blue"), "SFX " + m.name,
+                                       "auto-placed by kinetic-editor", m.dur))
+    print("Sound markers placed: %d of %d" % (placed_markers, len(tl.markers)))
 
     items = timeline.GetItemListInTrack("video", 1) or []
     lut = tl.grade.get("lut")
@@ -154,8 +204,7 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
         for c in tl.clips:
             if c.rec_in == rec:
                 for e in c.effects:
-                    timeline.AddMarker(start + c.rec_in + e.offset, "Green", "FX " + e.kind,
-                                       str(e.params), max(1, e.dur), "kinetic")
+                    put_marker(timeline, c.rec_in + e.offset, "Green", "FX " + e.kind, str(e.params), e.dur)
                     if e.kind == "punch":
                         z = e.params.get("scale", 1.1)
                         item.SetProperty("ZoomX", z)
@@ -176,8 +225,8 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
         if lut and os.path.exists(lut) and not lut_done:
             item.SetLUT(1, os.path.abspath(lut))
     for o in tl.overlay_clips:
-        timeline.AddMarker(start + o["frame"], "Pink", "OVERLAY " + os.path.basename(o["file"]),
-                           "opacity %s - Screen/Add blend" % o.get("opacity", 1), max(1, o["dur"]), "kinetic")
+        put_marker(timeline, o["frame"], "Pink", "OVERLAY " + os.path.basename(o["file"]),
+                   "opacity %s - Screen/Add blend" % o.get("opacity", 1), o["dur"])
     summary = "Applied: %d clips (%d LUT looks), %d markers, letterbox crop %dpx. Grain: see README." \
               % (len(items), baked, len(tl.markers), crop)
     if tl.sfx_clips:
