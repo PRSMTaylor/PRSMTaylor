@@ -12,6 +12,10 @@ import os
 import random
 import sys
 
+for _p in ("/opt/homebrew/bin", "/usr/local/bin"):  # Resolve launches with a minimal PATH (ffmpeg/ffprobe)
+    if os.path.isdir(_p) and _p not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+
 REPO = r"E:\!Github\kinetic-editor"
 try:  # written by `python kinetic_tools.py install` so the hub works on any machine
     with open(os.path.join(os.path.expanduser("~"), ".kinetic_repo"), encoding="utf-8") as _f:
@@ -64,8 +68,14 @@ def sfx_dirs(cfg):
 POOL_ITEMS = {}  # file path -> Resolve media pool item, so edits reuse the already-linked media
 
 
+def _mpi(item):
+    # Resolve proxies answer hasattr() for every name, so test callability instead
+    getter = getattr(item, "GetMediaPoolItem", None)
+    return getter() if callable(getter) else item
+
+
 def _clip_path(item):
-    mpi = item.GetMediaPoolItem() if hasattr(item, "GetMediaPoolItem") else item
+    mpi = _mpi(item)
     return (mpi.GetClipProperty("File Path") or "") if mpi else ""
 
 
@@ -87,7 +97,8 @@ def resolve_footage(text):
         tl = project.GetCurrentTimeline()
         items = [i for t in range(1, (tl.GetTrackCount("video") or 0) + 1) for i in tl.GetItemListInTrack("video", t) or []]
     elif key == "selected":
-        items = pool.GetSelectedClips() if hasattr(pool, "GetSelectedClips") else []
+        getter = getattr(pool, "GetSelectedClips", None)
+        items = (getter() if callable(getter) else None) or []
         if not items:
             items = pool.GetCurrentFolder().GetClipList() or []
     elif key in ("folder", ""):
@@ -110,9 +121,9 @@ def resolve_footage(text):
         path = _clip_path(i)
         if path and os.path.isfile(path) and path not in paths:
             paths.append(path)
-            POOL_ITEMS[path] = i.GetMediaPoolItem() if hasattr(i, "GetMediaPoolItem") else i
+            POOL_ITEMS[path] = _mpi(i)
     if not paths:
-        raise ValueError("No usable clips found for '%s' (need clips backed by files)" % text)
+        raise ValueError("No usable clips found for '%s' (%d candidates, none with an existing file path)" % (text, len(items)))
     return ";".join(paths)
 
 
