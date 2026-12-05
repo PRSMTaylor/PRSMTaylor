@@ -67,9 +67,10 @@ def import_sfx_bin(pool, tl, bed=None, sfx_dir=None, limit=300):
     plus extra files from the SFX folder so they can be dragged in by hand."""
     files = [s["file"] for s in tl.sfx_clips]
     if sfx_dir:
-        from kinetic_extras import scan_media, split_dirs
+        from kinetic_extras import scan_media, split_audio_files, split_dirs
         for d in split_dirs(sfx_dir):
             files += scan_media(d, (".wav", ".mp3", ".aif", ".aiff", ".flac"))
+        files += split_audio_files(sfx_dir)
     seen, paths = set(), []
     for f in ([bed] if bed and os.path.isfile(bed) else []) + files:
         f = os.path.abspath(f)
@@ -161,7 +162,121 @@ def build_from_pool(project, pool, tl, name, pool_items):
     return timeline
 
 
-def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None):
+ITEM_PROPS = ("Pan", "Tilt", "ZoomX", "ZoomY", "Opacity", "RotationAngle", "CompositeMode")
+
+
+def _mpi_of(item):
+    getter = getattr(item, "GetMediaPoolItem", None)  # Resolve proxies answer hasattr() for everything
+    try:
+        return getter() if callable(getter) else None
+    except Exception:
+        return None
+
+
+def harvest_effects(project, track):
+    """Copy the adjustment clips on video `track` of the open timeline: Fusion comp, Inspector values,
+    length. Effects built from Resolve's own OFX/colour tools cannot be read through scripting."""
+    import tempfile
+    timeline = project.GetCurrentTimeline()
+    if not timeline or not track:
+        return []
+    items = timeline.GetItemListInTrack("video", int(track)) or []
+    folder = tempfile.mkdtemp(prefix="kinetic_fx_")
+    out, seen = [], set()
+    for i, it in enumerate(items):
+        name = it.GetName()
+        if name in seen:
+            continue
+        seen.add(name)
+        fx = {"name": name, "dur": max(2, int(it.GetDuration())), "comp": None, "props": {}, "mpi": _mpi_of(it)}
+        try:
+            if (it.GetFusionCompCount() or 0) > 0:
+                path = os.path.join(folder, "fx%d.comp" % i)
+                if it.ExportFusionComp(path, 1):
+                    fx["comp"] = path
+        except Exception:
+            pass
+        for key in ITEM_PROPS:
+            try:
+                val = it.GetProperty(key)
+                if val is not None:
+                    fx["props"][key] = val
+            except Exception:
+                pass
+        out.append(fx)
+    print("Harvested %d effect clip(s) from V%s: %s" % (len(out), track, ", ".join(f["name"] for f in out)))
+    return out
+
+
+def _tc(frames, fps):
+    fps = int(round(fps))
+    return "%02d:%02d:%02d:%02d" % (frames // (fps * 3600), frames // (fps * 60) % 60, frames // fps % 60, frames % fps)
+
+
+def place_effects(project, pool, timeline, tl, effects, start):
+    """Put copies of the harvested effects on a new top video track at each sound hit."""
+    hits = sorted({m.frame for m in tl.markers if m.name in ("impact", "hit")})
+    if not hits:
+        hits = [c.rec_in for c in tl.clips[::4]]
+    spaced = []
+    for f in hits:
+        if not spaced or f - spaced[-1] >= 6:
+            spaced.append(f)
+    n = timeline.GetTrackCount("video") or 1
+    if not timeline.AddTrack("video"):
+        print("Effects: could not add a video track")
+        return 0
+    track = timeline.GetTrackCount("video")
+    fps = int(round(float(timeline.GetSetting("timelineFrameRate") or tl.fps)))
+    placed = 0
+    for k, frame in enumerate(spaced):
+        fx = effects[k % len(effects)]
+        rec, length = start + frame, fx["dur"]
+        item = None
+        if fx["mpi"]:
+            try:
+                res = pool.AppendToTimeline([{"mediaPoolItem": fx["mpi"], "startFrame": 0, "endFrame": length - 1,
+                                              "trackIndex": track, "recordFrame": rec, "mediaType": 1}])
+                item = res[0] if res else None
+            except Exception:
+                item = None
+        if not item:
+            if k and not placed:
+                break
+            timeline.SetCurrentTimecode(_tc(rec, fps))
+            locked = {}
+            for t in range(1, n + 1):
+                locked[t] = timeline.GetIsTrackLocked("video", t)
+                timeline.SetTrackLock("video", t, True)
+            try:
+                item = timeline.InsertGeneratorIntoTimeline("Adjustment Clip")
+            finally:
+                for t, was in locked.items():
+                    timeline.SetTrackLock("video", t, was)
+            if item and item.GetDuration() > length + 2 and k + 1 < len(spaced) \
+                    and spaced[k + 1] - frame < item.GetDuration():
+                print("Effects: Resolve inserts fixed-length adjustment clips here, so only the first was placed. "
+                      "Shorten it by hand, or enable the media pool route (needs the clip in the Media Pool).")
+                placed += 1
+                break
+        if not item:
+            continue
+        if fx["comp"]:
+            try:
+                item.ImportFusionComp(fx["comp"])
+            except Exception as e:
+                print("Effects: ImportFusionComp failed:", e)
+        for key, val in fx["props"].items():
+            try:
+                item.SetProperty(key, val)
+            except Exception:
+                pass
+        placed += 1
+    print("Effects placed: %d of %d on V%d" % (placed, len(spaced), track))
+    return placed
+
+
+def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None, effects=None):
     tl = Timeline.load(json_path)
     xml_path = xml_path or os.path.splitext(json_path)[0] + ".fcpxml"
     r = get_resolve()
@@ -252,6 +367,11 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_it
             item.SetProperty("CropBottom", crop)
         if lut and os.path.exists(lut) and not lut_done:
             item.SetLUT(1, os.path.abspath(lut))
+    if effects:
+        try:
+            place_effects(project, pool, timeline, tl, effects, start)
+        except Exception as e:
+            print("Effects placement failed:", e)
     for o in tl.overlay_clips:
         put_marker(timeline, o["frame"], "Pink", "OVERLAY " + os.path.basename(o["file"]),
                    "opacity %s - Screen/Add blend" % o.get("opacity", 1), o["dur"])

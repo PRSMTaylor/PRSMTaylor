@@ -32,7 +32,7 @@ from kinetic_timeline import list_presets  # noqa: E402
 
 resolve_adapter.resolve = resolve  # noqa: F821  (hand Resolve's injected object to the adapter)
 
-DEFAULTS = {"audio": "", "footage": "resolve:selected", "secs": "60", "bpm": "128", "length": "30",
+DEFAULTS = {"audio": "", "footage": "resolve:selected", "secs": "60", "fxtrack": "2", "bpm": "128", "length": "30",
             "fps": "24", "size": "1080x1350", "favs": [], "d_all": "1", "d_impact": "1", "d_gear": "1",
             "d_riser": "1", "cuts": "0.75"}
 BLURBS = {"kinetic": "fast beat cuts", "festival": "rave strobe look", "cinematic": "slow, graded",
@@ -146,6 +146,21 @@ def bin_names():
     return names
 
 
+def browse(kind, title):
+    """Native file/folder picker. kind: 'file' or 'folder'. Returns a path or ''."""
+    try:
+        if sys.platform == "darwin":
+            import subprocess
+            what = "file" if kind == "file" else "folder"
+            out = subprocess.run(["osascript", "-e", 'POSIX path of (choose %s with prompt "%s")' % (what, title)],
+                                 capture_output=True, text=True)
+            return out.stdout.strip().rstrip("\n")
+        req = fusion.RequestFile if kind == "file" else fusion.RequestDir  # noqa: F821
+        return req(title) or ""
+    except Exception:
+        return ""
+
+
 def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     seed = random.randrange(1, 99999)
     out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
@@ -179,8 +194,12 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     if dry:
         return seed, "preview only"
     base = os.path.join(out, "kinetic_edit")
+    effects = None
+    if str(cfg.get("fxtrack", "")).strip():
+        effects = resolve_adapter.harvest_effects(
+            resolve.GetProjectManager().GetCurrentProject(), cfg["fxtrack"].strip())  # noqa: F821
     return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), song or None, sfx_dirs(cfg) or None,
-                                                 pool_items=dict(POOL_ITEMS))
+                                                 pool_items=dict(POOL_ITEMS), effects=effects or None)
 
 
 def main():
@@ -215,10 +234,13 @@ def main():
                                ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"})]),
                 ]),
                 ui.VGroup({"Spacing": 6}, [
-                    ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song (optional - leave empty to use BPM + length below)"}),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song (optional - leave empty to use BPM + length below)"}),
+                               ui.Button({"ID": "b_audio_f", "Text": "File", "Weight": 0})]),
                     ui.ComboBox({"ID": "source", "Weight": 0}),
-                    ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
                                  "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:BinName"}),
+                               ui.Button({"ID": "b_footage_f", "Text": "File", "Weight": 0}),
+                               ui.Button({"ID": "b_footage_d", "Text": "Folder", "Weight": 0})]),
                     ui.HGroup({"Weight": 0}, [ui.Label({"Text": "No song: BPM / edit length (s):", "Weight": 0}),
                                ui.LineEdit({"ID": "bpm", "Text": cfg["bpm"]}),
                                ui.LineEdit({"ID": "length", "Text": cfg["length"]})]),
@@ -230,15 +252,22 @@ def main():
                     ui.Label({"Text": "", "Weight": 1}),
                 ]),
                 ui.VGroup({"Spacing": 6}, [
-                    ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
-                    ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder (optional)"}),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder or file (optional)"}),
+                               ui.Button({"ID": "b_sfx_f", "Text": "File", "Weight": 0}),
+                               ui.Button({"ID": "b_sfx_d", "Text": "Folder", "Weight": 0})]),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder or file (optional)"}),
+                               ui.Button({"ID": "b_sfx2_f", "Text": "File", "Weight": 0}),
+                               ui.Button({"ID": "b_sfx2_d", "Text": "Folder", "Weight": 0})]),
+                    ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Reuse effect clips from video track # (empty = off):", "Weight": 0}),
+                               ui.LineEdit({"ID": "fxtrack", "Text": cfg["fxtrack"]})]),
                     ui.HGroup({"Weight": 0}, [ui.Label({"Text": "SFX density (0=off 1=normal 2=double):", "Weight": 0}),
                                ui.LineEdit({"ID": "d_all", "Text": cfg["d_all"], "ToolTip": "overall"}),
                                ui.LineEdit({"ID": "d_impact", "Text": cfg["d_impact"], "ToolTip": "impacts on cuts"}),
                                ui.LineEdit({"ID": "d_gear", "Text": cfg["d_gear"], "ToolTip": "gear shifts"}),
                                ui.LineEdit({"ID": "d_riser", "Text": cfg["d_riser"], "ToolTip": "risers"})]),
-                    ui.LineEdit({"ID": "overlays", "Text": cfg.get("overlays", ""),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "overlays", "Text": cfg.get("overlays", ""),
                                  "PlaceholderText": "Overlay folder: grain/leaks (optional)"}),
+                               ui.Button({"ID": "b_overlays_d", "Text": "Folder", "Weight": 0})]),
                     ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "lock", "PlaceholderText": "Lock phrases e.g. 0,2,5"}),
                                ui.LineEdit({"ID": "qn", "Text": "3", "PlaceholderText": "queue N"}),
                                ui.LineEdit({"ID": "sname", "PlaceholderText": "new style name"})]),
@@ -293,7 +322,7 @@ def main():
 
     def read_cfg():
         cfg.update({k: items[k].Text.strip('" ') for k in
-                    ("audio", "footage", "bpm", "length", "secs", "fps", "size", "sfx", "sfx2", "overlays",
+                    ("audio", "footage", "fxtrack", "bpm", "length", "secs", "fps", "size", "sfx", "sfx2", "overlays",
                      "d_all", "d_impact", "d_gear", "d_riser", "cuts")})
         with open(CFG, "w") as f:
             json.dump(cfg, f)
@@ -358,6 +387,22 @@ def main():
         state["q"] = items["search"].Text.strip().lower()
         refresh()
 
+    def wire_browse(bid, field, kind, title, append=False):
+        def go(ev):
+            path = browse(kind, title)
+            if path:
+                cur = items[field].Text.strip()
+                items[field].Text = (cur + ";" + path) if (append and cur and not cur.lower().startswith("resolve:")) else path
+        setattr(getattr(win.On, bid), "Clicked", go)
+
+    wire_browse("b_audio_f", "audio", "file", "Choose the song")
+    wire_browse("b_footage_f", "footage", "file", "Choose a footage file", True)
+    wire_browse("b_footage_d", "footage", "folder", "Choose a footage folder", True)
+    wire_browse("b_sfx_f", "sfx", "file", "Choose an SFX file", True)
+    wire_browse("b_sfx_d", "sfx", "folder", "Choose an SFX folder", True)
+    wire_browse("b_sfx2_f", "sfx2", "file", "Choose an SFX file", True)
+    wire_browse("b_sfx2_d", "sfx2", "folder", "Choose an SFX folder", True)
+    wire_browse("b_overlays_d", "overlays", "folder", "Choose the overlay folder")
     win.On.styles.ItemClicked = on_style_click
     win.On.styles.ItemDoubleClicked = lambda ev: (on_style_click(ev), on_apply(ev))
     win.On.apply.Clicked = on_apply

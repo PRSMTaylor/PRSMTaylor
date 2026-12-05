@@ -111,6 +111,12 @@ def split_dirs(spec):
     return [p.strip().strip('"') for p in (spec or "").split(";") if os.path.isdir(p.strip().strip('"'))]
 
 
+def split_audio_files(spec):
+    """'a;b' -> single audio files named directly (the rest of the spec are folders)."""
+    parts = [p.strip().strip('"') for p in (spec or "").split(";")]
+    return [p for p in parts if os.path.isfile(p) and p.lower().endswith(AUDIO_EXT)]
+
+
 class SfxLibrary:
     def __init__(self, folder):
         self.by_cat = {c: [] for c in ALIASES}
@@ -118,6 +124,7 @@ class SfxLibrary:
         files = []
         for root in split_dirs(folder):  # several folders may be given, separated by ';'
             files += [(f, root) for f in scan_media(root, AUDIO_EXT)]
+        files += [(f, os.path.dirname(f)) for f in split_audio_files(folder)]
         for f, root in files:
             rel = os.path.relpath(f, root).lower()
             for cat, words in ALIASES.items():
