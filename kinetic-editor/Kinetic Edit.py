@@ -214,6 +214,7 @@ def main():
                        ui.Button({"ID": "random", "Text": "SURPRISE"})]),
             ui.Tree({"ID": "styles", "HeaderHidden": True, "MinimumSize": [200, 260], "Weight": 1,
                      "SelectionMode": "SingleSelection", "AlternatingRowColors": False}),
+            ui.Button({"ID": "apply", "Text": "APPLY SELECTED STYLE", "MinimumSize": [200, 44]}),
             ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"}),
             ui.Label({"ID": "status", "ObjectName": "sub", "Text": "Ready", "Alignment": {"AlignHCenter": True},
                       "Weight": 0}),
@@ -245,7 +246,14 @@ def main():
     def on_style_click(ev):
         idx = tree.IndexOfTopLevelItem(ev["item"])
         if 0 <= idx < len(shown_styles):
-            run(shown_styles[idx])
+            state["pick"] = shown_styles[idx]
+            items["status"].Text = "Selected: %s - press APPLY" % shown_styles[idx]
+
+    def on_apply(ev):
+        if state.get("pick") in styles:
+            run(state["pick"])
+        else:
+            items["status"].Text = "Pick a style from the list first"
 
     def read_cfg():
         cfg.update({k: items[k].Text.strip('" ') for k in
@@ -312,6 +320,8 @@ def main():
         refresh()
 
     win.On.styles.ItemClicked = on_style_click
+    win.On.styles.ItemDoubleClicked = lambda ev: (on_style_click(ev), on_apply(ev))
+    win.On.apply.Clicked = on_apply
     win.On.source.CurrentIndexChanged = on_source
     win.On.t_all.Clicked = lambda ev: set_tab("all")
     win.On.t_fav.Clicked = lambda ev: set_tab("fav")
