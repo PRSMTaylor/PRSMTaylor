@@ -98,13 +98,24 @@ def put_marker(timeline, frame, color, name, note, dur):
     return False
 
 
+def _frames(mpi):
+    try:
+        return int(float(mpi.GetClipProperty("Frames") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def build_from_pool(project, pool, tl, name, pool_items):
-    """Build the timeline straight from media pool clips (they stay linked; speed ramps are not applied)."""
+    """Build the timeline straight from media pool clips (they stay linked; speed ramps are not applied).
+    Returns the timeline, or None (after removing the empty timeline) so the caller can fall back."""
     paths = [s.path for s in tl.sources]
-    if not pool_items or any(p not in pool_items for p in paths):
+    missing = [p for p in paths if p not in (pool_items or {})]
+    if not pool_items or missing:
+        print("Media pool build skipped: %d source(s) not found in pool items" % len(missing))
         return None
     timeline = pool.CreateEmptyTimeline(name)
     if not timeline:
+        print("Media pool build: CreateEmptyTimeline failed")
         return None
     project.SetCurrentTimeline(timeline)
     for key, val in (("useCustomSettings", "1"), ("timelineFrameRate", str(tl.fps)),
@@ -113,23 +124,31 @@ def build_from_pool(project, pool, tl, name, pool_items):
             timeline.SetSetting(key, val)
         except Exception:
             pass
-    start = timeline.GetStartFrame()
-    infos = []
+    infos, expect = [], 0
     for c in tl.clips:
-        src = tl.sources[c.source]
-        mpi = pool_items[src.path]
+        mpi = pool_items[tl.sources[c.source].path]
         try:
             sfps = float(mpi.GetClipProperty("FPS") or 0) or tl.fps
         except (TypeError, ValueError):
             sfps = tl.fps
-        sf = int(round(c.src_in * sfps / tl.fps))
+        total = _frames(mpi)
         n = max(1, int(round(c.rec_dur * sfps / tl.fps)))
+        sf = int(round(c.src_in * sfps / tl.fps))
+        if total:
+            sf = max(0, min(sf, total - n))
+            n = min(n, total)
         infos.append({"mediaPoolItem": mpi, "startFrame": sf, "endFrame": sf + n - 1,
-                      "recordFrame": start + c.rec_in, "trackIndex": 1, "mediaType": 1})
+                      "trackIndex": 1, "mediaType": 1})
     placed = pool.AppendToTimeline(infos)
-    if not placed:
+    got = timeline.GetItemListInTrack("video", 1) or []
+    print("Media pool build: appended %s, %d clips on V1 (wanted %d)" % (
+        len(placed) if placed else placed, len(got), len(infos)))
+    if not got:
+        try:
+            pool.DeleteTimelines([timeline])
+        except Exception:
+            pass
         return None
-    print("Built timeline from media pool: %d of %d clips (linked media; speed ramps skipped)" % (len(placed), len(infos)))
     return timeline
 
 
