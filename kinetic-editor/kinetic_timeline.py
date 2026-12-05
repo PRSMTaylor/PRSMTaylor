@@ -307,6 +307,9 @@ def build_golden(p, rng, sources, fps, beat_frames, beat_len, end, bpm, width, h
     lens = sorted(set(p.get("phrase_beats", [8, 13, 8, 5, 13])))
     palettes = p.get("palette") or []
     palettes = [palettes] if isinstance(palettes, str) else list(palettes)
+    def as_list(v):
+        return [v] if isinstance(v, str) else list(v or [])
+    pal_burst, pal_hold = as_list(p.get("palette_burst")), as_list(p.get("palette_hold"))
     drums = p.get("drum") or []
     drums = [drums] if isinstance(drums, str) else list(drums)
     nb = len(beat_frames)
@@ -342,6 +345,8 @@ def build_golden(p, rng, sources, fps, beat_frames, beat_len, end, bpm, width, h
         last_len = L
         avoid = not locked
         pal = prng.choice(palettes) if palettes else ""
+        pal_b = prng.choice(pal_burst) if pal_burst else pal
+        pal_h = prng.choice(pal_hold) if pal_hold else pal
         # per-phrase variation: random subset of fx and burst length so each phrase differs
         fx_phrase = prng.sample(fx_pool, k=max(2, min(len(fx_pool), prng.randint(2, 4))))
         lo_p, hi_p = lo, max(lo, hi + prng.choice([0, 0, 1]))
@@ -379,7 +384,7 @@ def build_golden(p, rng, sources, fps, beat_frames, beat_len, end, bpm, width, h
         for n, voice in segs:
             si = pick_src(prng)
             last_src = si
-            c = Clip(si, pick_in(prng, si, n, avoid), n, cur, n, tag="stutter", palette=pal)
+            c = Clip(si, pick_in(prng, si, n, avoid), n, cur, n, tag="stutter", palette=pal_b)
             cands = [k for k in VOICE_FX.get(voice, []) if k in fx_pool] if voice else []
             cands = cands or fx_phrase
             kind = prng.choice([k for k in cands if k != last_fx] or cands)
@@ -404,7 +409,7 @@ def build_golden(p, rng, sources, fps, beat_frames, beat_len, end, bpm, width, h
                          ease="linear", motion_blur=p["motion_blur"])
             else:
                 c = Clip(si, pick_in(prng, si, hold, avoid), hold, cur, hold)
-            c.palette = pal
+            c.palette = pal_h
             roll = prng.random()
             dur_fx = max(2, min(8, hold // 3))
             if hold >= 12 and roll < p.get("crash_prob", 0.25):

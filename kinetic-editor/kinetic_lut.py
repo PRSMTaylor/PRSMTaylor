@@ -54,6 +54,7 @@ PALETTES = {
     "teal_orange": lambda c: saturate(contrast(split_tone(c, 0.35), 1.15), 1.2),
     "bleach": lambda c: contrast(saturate(c, 0.45), 1.5),
     "mono_hc": lambda c: contrast((luma(c),) * 3, 1.7),
+    "purple_duo": lambda c: contrast(gain((luma(c),) * 3, (0.95 + 0.5 * luma(c), 0.55 + 0.35 * luma(c), 1.25)), 1.5),
     "neon_purple": lambda c: saturate(contrast(gain(c, (1.05, 0.85, 1.2)), 1.2), 1.4),
     "cold_blue": lambda c: saturate(contrast(gain(c, (0.88, 0.98, 1.15)), 1.2), 0.9),
     "acid": lambda c: saturate(contrast(gain(c, (0.95, 1.1, 0.8)), 1.25), 1.5),

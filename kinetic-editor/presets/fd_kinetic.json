@@ -18,5 +18,26 @@
     0.072,
     0.102,
     0.133
-  ]
+  ],
+  "palette_burst": [
+    "purple_duo",
+    "mono_hc",
+    "mono_hc",
+    "purple_duo",
+    "bleach"
+  ],
+  "palette_hold": [
+    "faded",
+    "golden_hour",
+    "warm_orange"
+  ],
+  "burst_fx": [
+    "bw",
+    "flash",
+    "dirblur",
+    "scurve",
+    "invert"
+  ],
+  "crash_prob": 0.5,
+  "motion_blur": true
 }
