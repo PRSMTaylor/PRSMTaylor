@@ -28,7 +28,7 @@ from kinetic_timeline import list_presets  # noqa: E402
 
 resolve_adapter.resolve = resolve  # noqa: F821  (hand Resolve's injected object to the adapter)
 
-DEFAULTS = {"audio": os.path.join(REPO, "kinetic.wav"), "footage": "", "secs": "60",
+DEFAULTS = {"audio": "", "footage": "resolve:selected", "secs": "60", "bpm": "128", "length": "30",
             "fps": "24", "size": "1080x1350", "favs": [], "d_all": "1", "d_impact": "1", "d_gear": "1",
             "d_riser": "1", "cuts": "0.75"}
 BLURBS = {"kinetic": "fast beat cuts", "festival": "rave strobe look", "cinematic": "slow, graded",
@@ -138,12 +138,15 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
         footage = resolve_footage(footage)
     if os.path.isfile(footage):
         footage = "%s:%s" % (footage, cfg["secs"])
-    args = ["build", cfg["audio"], "-s", footage, "-p", style, "--footage-secs", cfg["secs"] or "0",
+    song = cfg["audio"].strip()
+    args = ["build", song or "none", "-s", footage, "-p", style, "--footage-secs", cfg["secs"] or "0",
             "--fps", cfg["fps"], "--size", cfg["size"], "--seed", str(seed), "-o", out]
     try:
         args += ["--cut-density", str(float(cfg.get("cuts", "1")))]
     except ValueError:
         pass
+    if not song:  # no song: steady beat grid at the chosen BPM for the chosen length
+        args += ["--bpm", str(float(cfg.get("bpm") or 128)), "--max-seconds", str(float(cfg.get("length") or 30))]
     if sfx_dirs(cfg):
         args += ["--sfx-dir", sfx_dirs(cfg)]
         for k in ("all", "impact", "gear", "riser"):
@@ -159,7 +162,7 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     if dry:
         return seed, "preview only"
     base = os.path.join(out, "kinetic_edit")
-    return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), cfg["audio"], sfx_dirs(cfg) or None)
+    return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), song or None, sfx_dirs(cfg) or None)
 
 
 def main():
@@ -194,10 +197,13 @@ def main():
                                ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"})]),
                 ]),
                 ui.VGroup({"Spacing": 6}, [
-                    ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
+                    ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song (optional - leave empty to use BPM + length below)"}),
                     ui.ComboBox({"ID": "source", "Weight": 0}),
                     ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
                                  "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:BinName"}),
+                    ui.HGroup({"Weight": 0}, [ui.Label({"Text": "No song: BPM / edit length (s):", "Weight": 0}),
+                               ui.LineEdit({"ID": "bpm", "Text": cfg["bpm"]}),
+                               ui.LineEdit({"ID": "length", "Text": cfg["length"]})]),
                     ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "secs", "Text": cfg["secs"], "PlaceholderText": "secs"}),
                                ui.LineEdit({"ID": "fps", "Text": cfg["fps"], "PlaceholderText": "fps"}),
                                ui.LineEdit({"ID": "size", "Text": cfg["size"], "PlaceholderText": "WxH"})]),
@@ -269,13 +275,16 @@ def main():
 
     def read_cfg():
         cfg.update({k: items[k].Text.strip('" ') for k in
-                    ("audio", "footage", "secs", "fps", "size", "sfx", "sfx2", "overlays",
+                    ("audio", "footage", "bpm", "length", "secs", "fps", "size", "sfx", "sfx2", "overlays",
                      "d_all", "d_impact", "d_gear", "d_riser", "cuts")})
         with open(CFG, "w") as f:
             json.dump(cfg, f)
-        if not os.path.isfile(cfg["audio"]) or not (
-                cfg["footage"].lower().startswith("resolve:") or os.path.exists(cfg["footage"].split(";")[0].strip('" '))):
-            items["status"].Text = "Set valid song and footage paths first"
+        cfg["footage"] = cfg["footage"] or "resolve:selected"
+        if cfg["audio"] and not os.path.isfile(cfg["audio"]):
+            items["status"].Text = "Song file not found (leave it empty to build without a song)"
+            return False
+        if not (cfg["footage"].lower().startswith("resolve:") or os.path.exists(cfg["footage"].split(";")[0].strip('" '))):
+            items["status"].Text = "Footage not found - pick a Media Pool source on the Source tab"
             return False
         return True
 

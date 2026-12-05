@@ -96,7 +96,14 @@ def main(argv=None):
         print("\n".join(list_presets()))
         return 0
 
-    info = analyze(args.audio, bpm=args.bpm or None, offset=args.offset)
+    if args.cmd == "build" and args.audio.strip().lower() in ("", "none", "-"):
+        # no song: lay the cuts on a steady grid at --bpm (default 128) for --max-seconds
+        bpm = args.bpm or 128.0
+        dur = args.max_seconds or 60.0
+        grid = regular_grid(bpm, dur, args.offset)
+        info = {"bpm": bpm, "beats": grid, "onsets": grid, "duration": dur}
+    else:
+        info = analyze(args.audio, bpm=args.bpm or None, offset=args.offset)
     if args.cmd == "analyze":
         json.dump(info, sys.stdout, indent=2)
         print()
