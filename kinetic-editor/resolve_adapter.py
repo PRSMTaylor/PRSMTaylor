@@ -208,6 +208,41 @@ def harvest_effects(project, track):
     return out
 
 
+def harvest_audio(project):
+    """Remember the audio clips on the open timeline so they can be re-laid on the new one."""
+    timeline = project.GetCurrentTimeline()
+    if not timeline:
+        return []
+    base = timeline.GetStartFrame()
+    out = []
+    for t in range(1, (timeline.GetTrackCount("audio") or 0) + 1):
+        for it in timeline.GetItemListInTrack("audio", t) or []:
+            mpi = _mpi_of(it)
+            if not mpi:
+                continue
+            try:
+                out.append({"mpi": mpi, "track": t, "rec": it.GetStart() - base,
+                            "src_in": int(it.GetLeftOffset()), "dur": int(it.GetDuration()), "name": it.GetName()})
+            except Exception:
+                pass
+    print("Kept %d audio clip(s) from the current timeline" % len(out))
+    return out
+
+
+def restore_audio(pool, timeline, clips, start):
+    n = 0
+    for c in clips:
+        track = _ensure_audio_tracks(timeline, c["track"] + 1)  # +1 leaves the song's track alone
+        info = {"mediaPoolItem": c["mpi"], "mediaType": 2, "trackIndex": c["track"] + 1,
+                "recordFrame": start + c["rec"], "startFrame": c["src_in"], "endFrame": c["src_in"] + c["dur"] - 1}
+        try:
+            if pool.AppendToTimeline([info]):
+                n += 1
+        except Exception as e:
+            print("Audio restore failed:", e)
+    print("Audio restored: %d of %d" % (n, len(clips)))
+
+
 def _tc(frames, fps):
     fps = int(round(fps))
     return "%02d:%02d:%02d:%02d" % (frames // (fps * 3600), frames // (fps * 60) % 60, frames // fps % 60, frames % fps)
@@ -276,7 +311,7 @@ def place_effects(project, pool, timeline, tl, effects, start):
     return placed
 
 
-def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None, effects=None):
+def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None, effects=None, keep_audio=None):
     tl = Timeline.load(json_path)
     xml_path = xml_path or os.path.splitext(json_path)[0] + ".fcpxml"
     r = get_resolve()
@@ -367,6 +402,11 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_it
             item.SetProperty("CropBottom", crop)
         if lut and os.path.exists(lut) and not lut_done:
             item.SetLUT(1, os.path.abspath(lut))
+    if keep_audio:
+        try:
+            restore_audio(pool, timeline, keep_audio, start)
+        except Exception as e:
+            print("Audio restore failed:", e)
     if effects:
         try:
             place_effects(project, pool, timeline, tl, effects, start)

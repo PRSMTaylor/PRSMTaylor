@@ -145,7 +145,14 @@ def analyze(path, bpm=None, offset=0.0):
     import os
     if not os.path.isfile(path):
         raise SystemExit("File not found: %s (cwd: %s)" % (path, os.getcwd()))
-    if not path.lower().endswith(".wav"):
+    plain = False
+    if path.lower().endswith(".wav"):
+        try:
+            with wave.open(path, "rb"):
+                plain = True
+        except (wave.Error, EOFError):  # float / extensible WAVs: let ffmpeg convert
+            plain = False
+    if not plain:
         import shutil, subprocess, tempfile
         if not shutil.which("ffmpeg"):
             raise SystemExit("ffmpeg not found on PATH; install it or supply a .wav file")

@@ -32,7 +32,7 @@ from kinetic_timeline import list_presets  # noqa: E402
 
 resolve_adapter.resolve = resolve  # noqa: F821  (hand Resolve's injected object to the adapter)
 
-DEFAULTS = {"audio": "", "footage": "resolve:selected", "secs": "60", "fxtrack": "2", "bpm": "128", "length": "30",
+DEFAULTS = {"audio": "", "footage": "resolve:selected", "secs": "60", "fxtrack": "2", "keepaudio": True, "bpm": "128", "length": "30",
             "fps": "24", "size": "1080x1350", "favs": [], "d_all": "1", "d_impact": "1", "d_gear": "1",
             "d_riser": "1", "cuts": "0.75"}
 BLURBS = {"kinetic": "fast beat cuts", "festival": "rave strobe look", "cinematic": "slow, graded",
@@ -195,11 +195,14 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
         return seed, "preview only"
     base = os.path.join(out, "kinetic_edit")
     effects = None
+    keep_audio = None
+    if cfg.get("keepaudio"):
+        keep_audio = resolve_adapter.harvest_audio(resolve.GetProjectManager().GetCurrentProject())  # noqa: F821
     if str(cfg.get("fxtrack", "")).strip():
         effects = resolve_adapter.harvest_effects(
             resolve.GetProjectManager().GetCurrentProject(), cfg["fxtrack"].strip())  # noqa: F821
     return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), song or None, sfx_dirs(cfg) or None,
-                                                 pool_items=dict(POOL_ITEMS), effects=effects or None)
+                                                 pool_items=dict(POOL_ITEMS), effects=effects or None, keep_audio=keep_audio)
 
 
 def main():
@@ -258,6 +261,7 @@ def main():
                     ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder or file (optional)"}),
                                ui.Button({"ID": "b_sfx2_f", "Text": "File", "Weight": 0}),
                                ui.Button({"ID": "b_sfx2_d", "Text": "Folder", "Weight": 0})]),
+                    ui.CheckBox({"ID": "keepaudio", "Text": "Keep the audio in the current timeline", "Checked": bool(cfg["keepaudio"])}),
                     ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Reuse effect clips from video track # (empty = off):", "Weight": 0}),
                                ui.LineEdit({"ID": "fxtrack", "Text": cfg["fxtrack"]})]),
                     ui.HGroup({"Weight": 0}, [ui.Label({"Text": "SFX density (0=off 1=normal 2=double):", "Weight": 0}),
@@ -324,6 +328,7 @@ def main():
         cfg.update({k: items[k].Text.strip('" ') for k in
                     ("audio", "footage", "fxtrack", "bpm", "length", "secs", "fps", "size", "sfx", "sfx2", "overlays",
                      "d_all", "d_impact", "d_gear", "d_riser", "cuts")})
+        cfg["keepaudio"] = bool(items["keepaudio"].Checked)
         with open(CFG, "w") as f:
             json.dump(cfg, f)
         cfg["footage"] = cfg["footage"] or "resolve:selected"
