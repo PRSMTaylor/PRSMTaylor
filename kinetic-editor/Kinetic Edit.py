@@ -175,53 +175,65 @@ def main():
 
     sources = SOURCES + [("Bin: " + n, "resolve:" + n) for n in bin_names()]
     win = disp.AddWindow({"ID": "kin", "WindowTitle": "KINETIC HUB",
-                          "Geometry": [200, 40, 560, 820],
+                          "Geometry": [200, 40, 520, 560],
                           "StyleSheet": CSS}, [
-        ui.VGroup({"Spacing": 8}, [
+        ui.VGroup({"Spacing": 6}, [
             ui.Label({"ID": "title", "ObjectName": "title", "Text": "KINETIC HUB", "Alignment": {"AlignHCenter": True},
                       "Weight": 0}),
-            ui.Label({"ObjectName": "sub", "Text": "beat-synced kinetic + cinematic edits", "Alignment": {"AlignHCenter": True},
-                      "Weight": 0}),
-            ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
-            ui.ComboBox({"ID": "source", "Weight": 0}),
-            ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
-                         "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:folder / resolve:timeline / resolve:BinName"}),
-            ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
-            ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder (optional)"}),
-            ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Fast-cut amount (0.5=fewer 1=style 1.5=more):", "Weight": 0}),
-                       ui.LineEdit({"ID": "cuts", "Text": cfg["cuts"]})]),
-            ui.HGroup({"Weight": 0}, [ui.Label({"Text": "SFX density (0=off 1=normal 2=double):", "Weight": 0}),
-                       ui.LineEdit({"ID": "d_all", "Text": cfg["d_all"], "ToolTip": "overall"}),
-                       ui.LineEdit({"ID": "d_impact", "Text": cfg["d_impact"], "ToolTip": "impacts on cuts"}),
-                       ui.LineEdit({"ID": "d_gear", "Text": cfg["d_gear"], "ToolTip": "gear shifts"}),
-                       ui.LineEdit({"ID": "d_riser", "Text": cfg["d_riser"], "ToolTip": "risers"})]),
-            ui.LineEdit({"ID": "overlays", "Text": cfg.get("overlays", ""),
-                         "PlaceholderText": "Overlay folder: grain/leaks (optional)"}),
-            ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "lock", "PlaceholderText": "Lock phrases e.g. 0,2,5"}),
-                       ui.LineEdit({"ID": "qn", "Text": "3", "PlaceholderText": "queue N"}),
-                       ui.LineEdit({"ID": "sname", "PlaceholderText": "new style name"})]),
-            ui.HGroup({"Weight": 0}, [ui.CheckBox({"ID": "dry", "Text": "Preview only (no import)"}),
-                       ui.CheckBox({"ID": "now", "Text": "Start render now"})]),
-            ui.HGroup({"Weight": 0}, [ui.Button({"ID": "reroll", "Text": "RE-ROLL (keep locks)"}),
-                       ui.Button({"ID": "save", "Text": "SAVE STYLE"}),
-                       ui.Button({"ID": "queue", "Text": "QUEUE N"})]),
-            ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "secs", "Text": cfg["secs"], "PlaceholderText": "secs"}),
-                       ui.LineEdit({"ID": "fps", "Text": cfg["fps"], "PlaceholderText": "fps"}),
-                       ui.LineEdit({"ID": "size", "Text": cfg["size"], "PlaceholderText": "WxH"})]),
-            ui.LineEdit({"ID": "search", "PlaceholderText": "Search styles..."}),
-            ui.HGroup({"Weight": 0}, [ui.Button({"ID": "t_all", "ObjectName": "tab_on", "Text": "ALL"}),
-                       ui.Button({"ID": "t_fav", "Text": "FAVS"}),
-                       ui.Button({"ID": "random", "Text": "SURPRISE"})]),
-            ui.Tree({"ID": "styles", "HeaderHidden": True, "MinimumSize": [200, 260], "Weight": 1,
-                     "SelectionMode": "SingleSelection", "AlternatingRowColors": False}),
-            ui.Button({"ID": "apply", "Text": "APPLY SELECTED STYLE", "MinimumSize": [200, 44]}),
-            ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"}),
+            ui.TabBar({"ID": "tabs", "Weight": 0}),
+            ui.Stack({"ID": "pages", "Weight": 1}, [
+                ui.VGroup({"Spacing": 6}, [
+                    ui.LineEdit({"ID": "search", "PlaceholderText": "Search styles..."}),
+                    ui.HGroup({"Weight": 0}, [ui.Button({"ID": "t_all", "ObjectName": "tab_on", "Text": "ALL"}),
+                               ui.Button({"ID": "t_fav", "Text": "FAVS"}),
+                               ui.Button({"ID": "random", "Text": "SURPRISE"})]),
+                    ui.Tree({"ID": "styles", "HeaderHidden": True, "MinimumSize": [200, 200], "Weight": 1,
+                             "SelectionMode": "SingleSelection", "AlternatingRowColors": False}),
+                    ui.Button({"ID": "apply", "Text": "APPLY SELECTED STYLE", "MinimumSize": [200, 44]}),
+                    ui.HGroup({"Weight": 0}, [ui.Button({"ID": "reroll", "Text": "RE-ROLL (keep locks)"}),
+                               ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"})]),
+                ]),
+                ui.VGroup({"Spacing": 6}, [
+                    ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
+                    ui.ComboBox({"ID": "source", "Weight": 0}),
+                    ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
+                                 "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:BinName"}),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "secs", "Text": cfg["secs"], "PlaceholderText": "secs"}),
+                               ui.LineEdit({"ID": "fps", "Text": cfg["fps"], "PlaceholderText": "fps"}),
+                               ui.LineEdit({"ID": "size", "Text": cfg["size"], "PlaceholderText": "WxH"})]),
+                    ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Fast-cut amount (0.5=fewer 1=style 1.5=more):", "Weight": 0}),
+                               ui.LineEdit({"ID": "cuts", "Text": cfg["cuts"]})]),
+                    ui.Label({"Text": "", "Weight": 1}),
+                ]),
+                ui.VGroup({"Spacing": 6}, [
+                    ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
+                    ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder (optional)"}),
+                    ui.HGroup({"Weight": 0}, [ui.Label({"Text": "SFX density (0=off 1=normal 2=double):", "Weight": 0}),
+                               ui.LineEdit({"ID": "d_all", "Text": cfg["d_all"], "ToolTip": "overall"}),
+                               ui.LineEdit({"ID": "d_impact", "Text": cfg["d_impact"], "ToolTip": "impacts on cuts"}),
+                               ui.LineEdit({"ID": "d_gear", "Text": cfg["d_gear"], "ToolTip": "gear shifts"}),
+                               ui.LineEdit({"ID": "d_riser", "Text": cfg["d_riser"], "ToolTip": "risers"})]),
+                    ui.LineEdit({"ID": "overlays", "Text": cfg.get("overlays", ""),
+                                 "PlaceholderText": "Overlay folder: grain/leaks (optional)"}),
+                    ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "lock", "PlaceholderText": "Lock phrases e.g. 0,2,5"}),
+                               ui.LineEdit({"ID": "qn", "Text": "3", "PlaceholderText": "queue N"}),
+                               ui.LineEdit({"ID": "sname", "PlaceholderText": "new style name"})]),
+                    ui.HGroup({"Weight": 0}, [ui.CheckBox({"ID": "dry", "Text": "Preview only (no import)"}),
+                               ui.CheckBox({"ID": "now", "Text": "Start render now"})]),
+                    ui.HGroup({"Weight": 0}, [ui.Button({"ID": "save", "Text": "SAVE STYLE"}),
+                               ui.Button({"ID": "queue", "Text": "QUEUE N"})]),
+                    ui.Label({"Text": "", "Weight": 1}),
+                ]),
+            ]),
             ui.Label({"ID": "status", "ObjectName": "sub", "Text": "Ready", "Alignment": {"AlignHCenter": True},
                       "Weight": 0}),
         ])])
     items = win.GetItems()
     for text, _ in sources:
         items["source"].AddItem(text)
+    for t in ("Styles", "Source", "Advanced"):
+        items["tabs"].AddTab(t)
+    win.On.tabs.CurrentChanged = lambda ev: setattr(items["pages"], "CurrentIndex", ev["Index"])
     tree = items["styles"]
     tree.ColumnCount = 1
     shown_styles = []
