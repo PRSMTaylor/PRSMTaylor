@@ -61,10 +61,62 @@ def sfx_dirs(cfg):
     return ";".join(p for p in (cfg.get("sfx", ""), cfg.get("sfx2", "")) if p.strip())
 
 
+def _clip_path(item):
+    mpi = item.GetMediaPoolItem() if hasattr(item, "GetMediaPoolItem") else item
+    return (mpi.GetClipProperty("File Path") or "") if mpi else ""
+
+
+def _folder_clips(folder, recurse):
+    out = list(folder.GetClipList() or [])
+    if recurse:
+        for sub in folder.GetSubFolderList() or []:
+            out += _folder_clips(sub, True)
+    return out
+
+
+def resolve_footage(text):
+    """'resolve:selected' | 'resolve:folder' | 'resolve:timeline' | 'resolve:Bin Name' -> 'a;b;c' of file paths."""
+    what = text.split(":", 1)[1].strip()
+    project = resolve.GetProjectManager().GetCurrentProject()  # noqa: F821
+    pool = project.GetMediaPool()
+    key = what.lower()
+    if key == "timeline":
+        tl = project.GetCurrentTimeline()
+        items = [i for t in range(1, (tl.GetTrackCount("video") or 0) + 1) for i in tl.GetItemListInTrack("video", t) or []]
+    elif key == "selected":
+        items = pool.GetSelectedClips() if hasattr(pool, "GetSelectedClips") else []
+        if not items:
+            items = pool.GetCurrentFolder().GetClipList() or []
+    elif key in ("folder", ""):
+        items = _folder_clips(pool.GetCurrentFolder(), False)
+    else:
+        found = []
+
+        def walk(f):
+            if f.GetName() == what:
+                found.append(f)
+            for sub in f.GetSubFolderList() or []:
+                walk(sub)
+        walk(pool.GetRootFolder())
+        if not found:
+            raise ValueError("No media pool bin named '%s'" % what)
+        items = _folder_clips(found[0], True)
+    paths = []
+    for i in items:
+        path = _clip_path(i)
+        if path and os.path.isfile(path) and path not in paths:
+            paths.append(path)
+    if not paths:
+        raise ValueError("No usable clips found for '%s' (need clips backed by files)" % text)
+    return ";".join(paths)
+
+
 def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     seed = random.randrange(1, 99999)
     out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
     footage = cfg["footage"]
+    if footage.lower().startswith("resolve:"):
+        footage = resolve_footage(footage)
     if os.path.isfile(footage):
         footage = "%s:%s" % (footage, cfg["secs"])
     args = ["build", cfg["audio"], "-s", footage, "-p", style, "--footage-secs", cfg["secs"] or "0",
@@ -115,7 +167,7 @@ def main():
                       "Weight": 0}),
             ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
             ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
-                         "PlaceholderText": "Footage: a file, a folder of clips, or a;b;c list"}),
+                         "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:folder / resolve:timeline / resolve:BinName"}),
             ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
             ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder (optional)"}),
             ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Fast-cut amount (0.5=fewer 1=style 1.5=more):", "Weight": 0}),
@@ -165,7 +217,8 @@ def main():
                      "d_all", "d_impact", "d_gear", "d_riser", "cuts")})
         with open(CFG, "w") as f:
             json.dump(cfg, f)
-        if not os.path.isfile(cfg["audio"]) or not os.path.exists(cfg["footage"].split(";")[0].strip('" ')):
+        if not os.path.isfile(cfg["audio"]) or not (
+                cfg["footage"].lower().startswith("resolve:") or os.path.exists(cfg["footage"].split(";")[0].strip('" '))):
             items["status"].Text = "Set valid song and footage paths first"
             return False
         return True
