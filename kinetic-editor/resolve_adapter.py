@@ -139,7 +139,16 @@ def build_from_pool(project, pool, tl, name, pool_items):
             n = min(n, total)
         infos.append({"mediaPoolItem": mpi, "startFrame": sf, "endFrame": sf + n - 1,
                       "trackIndex": 1, "mediaType": 1})
+    first = infos[0]
+    print("Media pool build: first clip %s frames=%s fps=%s range=%s-%s" % (
+        first["mediaPoolItem"].GetName(), _frames(first["mediaPoolItem"]),
+        first["mediaPoolItem"].GetClipProperty("FPS"), first["startFrame"], first["endFrame"]))
     placed = pool.AppendToTimeline(infos)
+    if not placed:  # retry without the optional keys, then clip by clip
+        slim = [{k: v for k, v in i.items() if k not in ("trackIndex", "mediaType")} for i in infos]
+        placed = pool.AppendToTimeline(slim)
+    if not placed:
+        placed = [x for i in slim if (x := pool.AppendToTimeline([i]))]
     got = timeline.GetItemListInTrack("video", 1) or []
     print("Media pool build: appended %s, %d clips on V1 (wanted %d)" % (
         len(placed) if placed else placed, len(got), len(infos)))
