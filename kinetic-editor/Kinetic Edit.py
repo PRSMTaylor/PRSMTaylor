@@ -111,6 +111,25 @@ def resolve_footage(text):
     return ";".join(paths)
 
 
+SOURCES = [("Typed path / folder (use the box below)", None),
+           ("Selected in Media Pool", "resolve:selected"),
+           ("Current Media Pool bin", "resolve:folder"),
+           ("Current timeline clips", "resolve:timeline")]
+
+
+def bin_names():
+    names = []
+    try:
+        def walk(f):
+            for sub in f.GetSubFolderList() or []:
+                names.append(sub.GetName())
+                walk(sub)
+        walk(resolve.GetProjectManager().GetCurrentProject().GetMediaPool().GetRootFolder())  # noqa: F821
+    except Exception:
+        pass
+    return names
+
+
 def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     seed = random.randrange(1, 99999)
     out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
@@ -154,11 +173,9 @@ def main():
         return ("%s %s   -   %s" % ("*" if s in cfg["favs"] else " ", s.upper().replace("_", " "),
                                     BLURBS.get(s, "custom"))).strip()
 
-    btns = [ui.Button({"ID": "s_" + s, "ObjectName": "row", "Text": label(s), "MinimumSize": [200, 40]})
-            for s in styles]
-    rows = [ui.HGroup({"Weight": 0}, btns[i:i + 2]) for i in range(0, len(btns), 2)]
+    sources = SOURCES + [("Bin: " + n, "resolve:" + n) for n in bin_names()]
     win = disp.AddWindow({"ID": "kin", "WindowTitle": "KINETIC HUB",
-                          "Geometry": [200, 40, 560, 120 + 40 * ((len(styles) + 1) // 2) + 680],
+                          "Geometry": [200, 40, 560, 820],
                           "StyleSheet": CSS}, [
         ui.VGroup({"Spacing": 8}, [
             ui.Label({"ID": "title", "ObjectName": "title", "Text": "KINETIC HUB", "Alignment": {"AlignHCenter": True},
@@ -166,6 +183,7 @@ def main():
             ui.Label({"ObjectName": "sub", "Text": "beat-synced kinetic + cinematic edits", "Alignment": {"AlignHCenter": True},
                       "Weight": 0}),
             ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
+            ui.ComboBox({"ID": "source", "Weight": 0}),
             ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
                          "PlaceholderText": "Footage: file, folder, a;b;c, or resolve:selected / resolve:folder / resolve:timeline / resolve:BinName"}),
             ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
@@ -194,22 +212,40 @@ def main():
             ui.HGroup({"Weight": 0}, [ui.Button({"ID": "t_all", "ObjectName": "tab_on", "Text": "ALL"}),
                        ui.Button({"ID": "t_fav", "Text": "FAVS"}),
                        ui.Button({"ID": "random", "Text": "SURPRISE"})]),
-            *rows,
+            ui.Tree({"ID": "styles", "HeaderHidden": True, "MinimumSize": [200, 260], "Weight": 1,
+                     "SelectionMode": "SingleSelection", "AlternatingRowColors": False}),
             ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"}),
             ui.Label({"ID": "status", "ObjectName": "sub", "Text": "Ready", "Alignment": {"AlignHCenter": True},
                       "Weight": 0}),
         ])])
     items = win.GetItems()
+    for text, _ in sources:
+        items["source"].AddItem(text)
+    tree = items["styles"]
+    tree.ColumnCount = 1
+    shown_styles = []
 
     def refresh():
-        shown = 0
+        tree.Clear()
+        del shown_styles[:]
         for s in styles:
-            ok = (state["q"] in s.lower() or state["q"] in BLURBS.get(s, "")) and \
-                 (state["tab"] == "all" or s in cfg["favs"])
-            items["s_" + s].Visible = ok
-            items["s_" + s].Text = label(s)
-            shown += ok
-        items["status"].Text = "%d of %d styles" % (shown, len(styles))
+            if (state["q"] in s.lower() or state["q"] in BLURBS.get(s, "")) and \
+                    (state["tab"] == "all" or s in cfg["favs"]):
+                row = tree.NewItem()
+                row.Text[0] = label(s)
+                tree.AddTopLevelItem(row)
+                shown_styles.append(s)
+        items["status"].Text = "%d of %d styles" % (len(shown_styles), len(styles))
+
+    def on_source(ev):
+        value = sources[items["source"].CurrentIndex][1]
+        if value:
+            items["footage"].Text = value
+
+    def on_style_click(ev):
+        idx = tree.IndexOfTopLevelItem(ev["item"])
+        if 0 <= idx < len(shown_styles):
+            run(shown_styles[idx])
 
     def read_cfg():
         cfg.update({k: items[k].Text.strip('" ') for k in
@@ -275,8 +311,8 @@ def main():
         state["q"] = items["search"].Text.strip().lower()
         refresh()
 
-    for s in styles:
-        setattr(getattr(win.On, "s_" + s), "Clicked", (lambda name: lambda ev: run(name))(s))
+    win.On.styles.ItemClicked = on_style_click
+    win.On.source.CurrentIndexChanged = on_source
     win.On.t_all.Clicked = lambda ev: set_tab("all")
     win.On.t_fav.Clicked = lambda ev: set_tab("fav")
     win.On.random.Clicked = lambda ev: run(None)
@@ -287,6 +323,7 @@ def main():
                                           queue=int(items["qn"].Text or 3))
     win.On.search.TextChanged = on_search
     win.On.kin.Close = lambda ev: disp.ExitLoop()
+    refresh()
     win.Show()
     disp.RunLoop()
     win.Hide()
