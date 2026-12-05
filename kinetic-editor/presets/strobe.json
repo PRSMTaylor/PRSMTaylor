@@ -1,0 +1,13 @@
+{
+  "base": "festival",
+  "name": "strobe",
+  "palette": ["mono_hc", "bleach"],
+  "drum": ["stutter", "roll", "trap"],
+  "cut_every_beats": 2,
+  "burst_prob": 0.6,
+  "burst_len": [1, 2],
+  "burst_cuts": [6, 16],
+  "transitions": {"invert": 4, "flash": 4, "glow": 1},
+  "energy": [0.7, 1.0, 1.4, 1.8],
+  "grade": {"lut": "", "contrast": 1.4, "saturation": 0.0, "temperature": 0}
+}

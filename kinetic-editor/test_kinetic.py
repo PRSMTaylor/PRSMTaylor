@@ -1,0 +1,197 @@
+import math
+import os
+import struct
+import tempfile
+import unittest
+import wave
+from xml.etree import ElementTree as ET
+
+from kinetic_audio import analyze, regular_grid
+from kinetic_export import timecode, to_edl, to_fcpxml
+from kinetic_tools import beat_picks, bin_path, keep_ranges, pick_ramp, silence_ranges
+from kinetic_timeline import (PRESETS, Source, Timeline, build_timeline, resolve_preset,
+                              source_frames, speed_at)
+
+
+def click_track(path, bpm=120, offset=0.25, seconds=10, sr=22050):
+    n = int(seconds * sr)
+    data = [0.0] * n
+    step = 60.0 / bpm
+    t = offset
+    while t < seconds - 0.05:
+        i0 = int(t * sr)
+        for k in range(int(0.03 * sr)):
+            data[i0 + k] += math.sin(2 * math.pi * 1500 * k / sr) * math.exp(-k / (0.006 * sr))
+        t += step
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"".join(struct.pack("<h", int(max(-1, min(1, v)) * 30000)) for v in data))
+
+
+class TestAudio(unittest.TestCase):
+    def test_click_track(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.wav")
+            click_track(p)
+            info = analyze(p)
+        self.assertAlmostEqual(info["bpm"], 120, delta=3)
+        # every beat within 60 ms of a real click
+        clicks = [0.25 + 0.5 * i for i in range(19)]
+        near = sum(1 for b in info["beats"] if min(abs(b - c) for c in clicks) < 0.06)
+        self.assertGreaterEqual(near, len(info["beats"]) - 1)
+
+    def test_grid(self):
+        self.assertEqual(regular_grid(120, 2.0), [0.0, 0.5, 1.0, 1.5, 2.0])
+
+
+class TestTimeline(unittest.TestCase):
+    def setUp(self):
+        self.beats = regular_grid(120, 16.0)
+        self.srcs = [Source("a.mp4", 20.0), Source("b.mp4", 8.0)]
+
+    def check(self, tl):
+        pos = 0
+        for c in tl.clips:
+            self.assertEqual(c.rec_in, pos)  # contiguous, no gaps
+            self.assertGreater(c.rec_dur, 0)
+            fr = int(tl.sources[c.source].duration * tl.fps)
+            self.assertLessEqual(c.src_in + c.src_dur, fr + c.rec_dur)
+            self.assertGreaterEqual(c.src_in, 0)
+            pos = c.rec_out
+        self.assertEqual(pos, tl.total_frames)
+
+    def test_presets_contiguous_and_deterministic(self):
+        for name in PRESETS:
+            a = build_timeline(self.beats, self.srcs, name, seed=3)
+            b = build_timeline(self.beats, self.srcs, name, seed=3)
+            self.check(a)
+            self.assertEqual(a.to_dict(), b.to_dict())
+            self.assertEqual(a.preset, name)
+
+    def test_kinetic_has_short_cuts_and_stutters(self):
+        tl = build_timeline(self.beats, self.srcs, "kinetic", seed=1)
+        self.assertTrue(any(c.tag == "stutter" and c.rec_dur <= 8 for c in tl.clips))
+        self.assertTrue(any(m.name == "impact" for m in tl.markers))
+
+    def test_cinematic_is_slower_and_not_letterboxed(self):
+        k = build_timeline(self.beats, self.srcs, "kinetic")
+        c = build_timeline(self.beats, self.srcs, "cinematic")
+        self.assertLess(len(c.clips), len(k.clips))
+        self.assertEqual(c.letterbox, 0.0)
+
+    def test_golden_rhythm_burst_then_hold(self):
+        tl = build_timeline(self.beats, self.srcs, "festival", seed=3)
+        kinds = {e.kind for c in tl.clips for e in c.effects}
+        self.assertTrue({"invert", "scurve", "hue"} & kinds)
+        short = [c.rec_dur <= 3 for c in tl.clips]
+        self.assertTrue(any(a and not b for a, b in zip(short, short[1:])))  # burst -> hold
+        self.assertTrue(any(c.rec_dur >= 12 for c in tl.clips))
+
+    def test_json_roundtrip(self):
+        tl = build_timeline(self.beats, self.srcs, "hybrid")
+        self.assertEqual(Timeline.from_dict(tl.to_dict()).to_dict(), tl.to_dict())
+
+    def test_custom_preset_override(self):
+        p = resolve_preset({"base": "kinetic", "rhythm": "", "stutter_prob": 0.0, "ramp_prob": 0.0})
+        tl = build_timeline(self.beats, self.srcs, p)
+        self.assertFalse(any(c.tag == "stutter" or c.speed_keys for c in tl.clips))
+
+    def test_file_styles_and_variation(self):
+        from kinetic_timeline import list_presets
+        for name in ("strobe", "slowburn", "glitch", "drop_build"):
+            self.assertIn(name, list_presets())
+            self.check(build_timeline(self.beats, self.srcs, name, seed=2))
+        a = build_timeline(self.beats, self.srcs, "festival", seed=1)
+        b = build_timeline(self.beats, self.srcs, "festival", seed=2)
+        self.assertNotEqual([c.rec_dur for c in a.clips], [c.rec_dur for c in b.clips])
+
+    def test_ramp_math(self):
+        keys = [[0, 1.0], [1, 3.0]]
+        self.assertAlmostEqual(speed_at(keys, "linear", 0.5), 2.0)
+        self.assertEqual(source_frames(keys, "linear", 10), 20)
+
+
+class TestExtras(unittest.TestCase):
+    def test_drums_cover_total(self):
+        import random
+        from kinetic_extras import DRUMS, drum_segments
+        for name in DRUMS:
+            segs = drum_segments(DRUMS[name], 10, 1, random.Random(1), 1)
+            self.assertEqual(sum(f for f, _ in segs), 10, name)
+
+    def test_lut_written_and_cached(self):
+        from kinetic_lut import lut_for
+        with tempfile.TemporaryDirectory() as d:
+            p = lut_for(d, "teal_orange", "invert")
+            self.assertTrue(os.path.isfile(p))
+            self.assertEqual(p, lut_for(d, "teal_orange", "invert"))
+            with open(p) as f:
+                self.assertIn("LUT_3D_SIZE 17", f.read())
+
+    def test_locks_keep_phrases_stable(self):
+        from kinetic_timeline import parse_locks
+        beats = [0.5 * i for i in range(1, 100)]
+        srcs = [Source(path="a.mp4", duration=60, fps=24, width=1080, height=1350)]
+        kw = dict(fps=24, width=1080, height=1350, bpm=120, max_duration=40)
+        a = build_timeline(beats, srcs, "paddy", seed=1, **kw)
+        b = build_timeline(beats, srcs, "paddy", seed=2, keep_seed=1, locks=parse_locks("all"), **kw)
+        key = lambda t: [(c.rec_in, c.src_in) for c in t.clips]
+        self.assertEqual(key(a), key(b))
+
+    def test_save_style_and_preview(self):
+        from kinetic_extras import preview_strip
+        from kinetic_timeline import save_style
+        beats = [0.5 * i for i in range(1, 60)]
+        srcs = [Source(path="a.mp4", duration=60, fps=24, width=1080, height=1350)]
+        tl = build_timeline(beats, srcs, "paddy", fps=24, width=1080, height=1350, bpm=120, max_duration=20)
+        self.assertTrue(preview_strip(tl))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(os.path.isfile(save_style("my look", "paddy", 5, d)))
+
+
+class TestExport(unittest.TestCase):
+    def setUp(self):
+        self.tl = build_timeline(regular_grid(120, 16.0), [Source("a.mp4", 20.0)], "kinetic", seed=2)
+
+    def test_timecode(self):
+        self.assertEqual(timecode(25, 24, 1), "01:00:01:01")
+
+    def test_edl(self):
+        edl = to_edl(self.tl)
+        self.assertIn("FCM: NON-DROP FRAME", edl)
+        self.assertEqual(sum(1 for l in edl.splitlines() if l[:3].isdigit()), len(self.tl.clips))
+
+    def test_fcpxml_parses(self):
+        xml = to_fcpxml(self.tl)
+        root = ET.fromstring(xml.split("\n", 2)[2])
+        self.assertEqual(len(root.findall(".//asset-clip")), len(self.tl.clips))
+
+
+class ToolsTests(unittest.TestCase):
+    def test_silence_keep_ranges(self):
+        log = "silence_start: 2.0\nsilence_end: 3.0 | silence_duration: 1\nsilence_start: 8.5"
+        s = silence_ranges(log)
+        self.assertEqual(s, [(2.0, 3.0), (8.5, None)])
+        keeps = keep_ranges(0, 10, s, pad=0.1)
+        self.assertEqual([(round(a, 2), round(b, 2)) for a, b in keeps], [(0, 2.1), (2.9, 8.6)])
+
+    def test_beat_picks_and_bins(self):
+        marks = beat_picks([0, 0.5, 1, 1.5, 2], [0.25], every=2, include_onsets=True)
+        self.assertEqual([k for _, k in marks], ["bar", "hit", "beat", "beat"])
+        self.assertEqual(bin_path({"Type": "Video", "Resolution": "1080x1920"}), ["Video", "Vertical"])
+        self.assertEqual(bin_path({"Type": "Audio"}), ["Audio"])
+
+    def test_ramp_model_exports(self):
+        from kinetic_timeline import Clip
+        keys = pick_ramp("slowmo_dip")
+        sd = source_frames(keys, "ease_in_out", 24)
+        tl = Timeline(24.0, 1080, 1350, "ramp", 0.0, 24, [Source("a.mp4", 10.0, "a.mp4")],
+                      [Clip(0, 0, sd, 0, 24, speed_keys=keys, ease="ease_in_out")], [], {}, 0.0, 0.0, [])
+        root = ET.fromstring(to_fcpxml(tl).split("\n", 2)[2])
+        self.assertEqual(len(root.findall(".//timeMap")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

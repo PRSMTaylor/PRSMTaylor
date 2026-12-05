@@ -1,0 +1,242 @@
+"""KINETIC HUB - style hub for DaVinci Resolve (Workspace > Scripts > Edit > Kinetic Edit).
+
+Install: copy THIS file into
+  %APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Edit
+and set REPO below. Set song + footage once (remembered), then click any style row to build and
+import that look as a new timeline. Click again for a fresh variation. Use the search box to
+filter, FAVS to show starred styles, and FAVOURITE to star/unstar the last style you built.
+Needs scripting enabled (Preferences > System > General > External scripting = Local), ffmpeg on PATH.
+"""
+import json
+import os
+import random
+import sys
+
+REPO = r"E:\!Github\kinetic-editor"
+try:  # written by `python kinetic_tools.py install` so the hub works on any machine
+    with open(os.path.join(os.path.expanduser("~"), ".kinetic_repo"), encoding="utf-8") as _f:
+        REPO = _f.read().strip() or REPO
+except OSError:
+    pass
+CFG = os.path.join(os.path.expanduser("~"), ".kinetic_editor.json")
+
+sys.path.insert(0, REPO)
+os.chdir(REPO)
+import kinetic_cli  # noqa: E402
+import resolve_adapter  # noqa: E402
+from kinetic_timeline import list_presets  # noqa: E402
+
+resolve_adapter.resolve = resolve  # noqa: F821  (hand Resolve's injected object to the adapter)
+
+DEFAULTS = {"audio": os.path.join(REPO, "kinetic.wav"), "footage": "", "secs": "60",
+            "fps": "24", "size": "1080x1350", "favs": [], "d_all": "1", "d_impact": "1", "d_gear": "1",
+            "d_riser": "1", "cuts": "0.75"}
+BLURBS = {"kinetic": "fast beat cuts", "festival": "rave strobe look", "cinematic": "slow, graded",
+          "hybrid": "cinematic + kinetic mix", "drop_build": "build, then drop", "glitch": "stutter + shake",
+          "slowburn": "long holds, slow ramps", "strobe": "invert / flash bursts",
+          "paddy": "crash zooms, RGB/invert hits, slow-mo ramps"}
+
+PURPLE = "#a855f7"
+CSS = """
+QWidget { background-color: #120a1c; color: #c9a7f5; font-family: Segoe UI; font-size: 12px; }
+QLabel#title { color: #c084fc; font-size: 26px; font-weight: 900; letter-spacing: 3px; }
+QLabel#sub { color: #6b4a8f; font-size: 10px; }
+QLineEdit { background-color: #1b1129; border: 1px solid #3b2457; border-radius: 10px; padding: 6px 10px; color: #e9d5ff; }
+QPushButton { background-color: #1b1129; border: 1px solid #3b2457; border-radius: 10px; padding: 8px; color: #d8b4fe; font-weight: bold; }
+QPushButton:hover { border: 1px solid #a855f7; background-color: #261638; }
+QPushButton#row { text-align: left; padding: 14px 16px; font-size: 13px; color: #c084fc; border: 1px solid #5b2a8c; }
+QPushButton#tab_on { border: 1px solid #a855f7; color: #e9d5ff; }
+"""
+
+
+def load_cfg():
+    try:
+        with open(CFG) as f:
+            return dict(DEFAULTS, **json.load(f))
+    except Exception:
+        return dict(DEFAULTS)
+
+
+def sfx_dirs(cfg):
+    return ";".join(p for p in (cfg.get("sfx", ""), cfg.get("sfx2", "")) if p.strip())
+
+
+def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
+    seed = random.randrange(1, 99999)
+    out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
+    footage = cfg["footage"]
+    if os.path.isfile(footage):
+        footage = "%s:%s" % (footage, cfg["secs"])
+    args = ["build", cfg["audio"], "-s", footage, "-p", style, "--footage-secs", cfg["secs"] or "0",
+            "--fps", cfg["fps"], "--size", cfg["size"], "--seed", str(seed), "-o", out]
+    try:
+        args += ["--cut-density", str(float(cfg.get("cuts", "1")))]
+    except ValueError:
+        pass
+    if sfx_dirs(cfg):
+        args += ["--sfx-dir", sfx_dirs(cfg)]
+        for k in ("all", "impact", "gear", "riser"):
+            try:
+                args += ["--%s-density" % ("sfx" if k == "all" else k), str(float(cfg.get("d_" + k, "1")))]
+            except ValueError:
+                pass
+    if cfg.get("overlays"):
+        args += ["--overlay-dir", cfg["overlays"]]
+    if keep_seed:
+        args += ["--keep-seed", str(keep_seed), "--lock", lock or "all"]
+    kinetic_cli.main(args)
+    if dry:
+        return seed, "preview only"
+    base = os.path.join(out, "kinetic_edit")
+    return seed, resolve_adapter.apply(base + ".json", base + ".fcpxml", "Kinetic %s %d" % (style, seed), cfg["audio"], sfx_dirs(cfg) or None)
+
+
+def main():
+    styles = list_presets()
+    cfg = load_cfg()
+    state = {"tab": "all", "last": None, "q": ""}
+    ui = fusion.UIManager  # noqa: F821  (injected by Resolve)
+    disp = bmd.UIDispatcher(ui)  # noqa: F821
+
+    def label(s):
+        return ("%s %s   -   %s" % ("*" if s in cfg["favs"] else " ", s.upper().replace("_", " "),
+                                    BLURBS.get(s, "custom"))).strip()
+
+    btns = [ui.Button({"ID": "s_" + s, "ObjectName": "row", "Text": label(s), "MinimumSize": [200, 40]})
+            for s in styles]
+    rows = [ui.HGroup({"Weight": 0}, btns[i:i + 2]) for i in range(0, len(btns), 2)]
+    win = disp.AddWindow({"ID": "kin", "WindowTitle": "KINETIC HUB",
+                          "Geometry": [200, 40, 560, 120 + 40 * ((len(styles) + 1) // 2) + 680],
+                          "StyleSheet": CSS}, [
+        ui.VGroup({"Spacing": 8}, [
+            ui.Label({"ID": "title", "ObjectName": "title", "Text": "KINETIC HUB", "Alignment": {"AlignHCenter": True},
+                      "Weight": 0}),
+            ui.Label({"ObjectName": "sub", "Text": "beat-synced kinetic + cinematic edits", "Alignment": {"AlignHCenter": True},
+                      "Weight": 0}),
+            ui.LineEdit({"ID": "audio", "Text": cfg["audio"], "PlaceholderText": "Song / video for the beat (full path)"}),
+            ui.LineEdit({"ID": "footage", "Text": cfg["footage"],
+                         "PlaceholderText": "Footage: a file, a folder of clips, or a;b;c list"}),
+            ui.LineEdit({"ID": "sfx", "Text": cfg.get("sfx", ""), "PlaceholderText": "SFX folder (optional)"}),
+            ui.LineEdit({"ID": "sfx2", "Text": cfg.get("sfx2", ""), "PlaceholderText": "2nd SFX folder (optional)"}),
+            ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Fast-cut amount (0.5=fewer 1=style 1.5=more):", "Weight": 0}),
+                       ui.LineEdit({"ID": "cuts", "Text": cfg["cuts"]})]),
+            ui.HGroup({"Weight": 0}, [ui.Label({"Text": "SFX density (0=off 1=normal 2=double):", "Weight": 0}),
+                       ui.LineEdit({"ID": "d_all", "Text": cfg["d_all"], "ToolTip": "overall"}),
+                       ui.LineEdit({"ID": "d_impact", "Text": cfg["d_impact"], "ToolTip": "impacts on cuts"}),
+                       ui.LineEdit({"ID": "d_gear", "Text": cfg["d_gear"], "ToolTip": "gear shifts"}),
+                       ui.LineEdit({"ID": "d_riser", "Text": cfg["d_riser"], "ToolTip": "risers"})]),
+            ui.LineEdit({"ID": "overlays", "Text": cfg.get("overlays", ""),
+                         "PlaceholderText": "Overlay folder: grain/leaks (optional)"}),
+            ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "lock", "PlaceholderText": "Lock phrases e.g. 0,2,5"}),
+                       ui.LineEdit({"ID": "qn", "Text": "3", "PlaceholderText": "queue N"}),
+                       ui.LineEdit({"ID": "sname", "PlaceholderText": "new style name"})]),
+            ui.HGroup({"Weight": 0}, [ui.CheckBox({"ID": "dry", "Text": "Preview only (no import)"}),
+                       ui.CheckBox({"ID": "now", "Text": "Start render now"})]),
+            ui.HGroup({"Weight": 0}, [ui.Button({"ID": "reroll", "Text": "RE-ROLL (keep locks)"}),
+                       ui.Button({"ID": "save", "Text": "SAVE STYLE"}),
+                       ui.Button({"ID": "queue", "Text": "QUEUE N"})]),
+            ui.HGroup({"Weight": 0}, [ui.LineEdit({"ID": "secs", "Text": cfg["secs"], "PlaceholderText": "secs"}),
+                       ui.LineEdit({"ID": "fps", "Text": cfg["fps"], "PlaceholderText": "fps"}),
+                       ui.LineEdit({"ID": "size", "Text": cfg["size"], "PlaceholderText": "WxH"})]),
+            ui.LineEdit({"ID": "search", "PlaceholderText": "Search styles..."}),
+            ui.HGroup({"Weight": 0}, [ui.Button({"ID": "t_all", "ObjectName": "tab_on", "Text": "ALL"}),
+                       ui.Button({"ID": "t_fav", "Text": "FAVS"}),
+                       ui.Button({"ID": "random", "Text": "SURPRISE"})]),
+            *rows,
+            ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"}),
+            ui.Label({"ID": "status", "ObjectName": "sub", "Text": "Ready", "Alignment": {"AlignHCenter": True},
+                      "Weight": 0}),
+        ])])
+    items = win.GetItems()
+
+    def refresh():
+        shown = 0
+        for s in styles:
+            ok = (state["q"] in s.lower() or state["q"] in BLURBS.get(s, "")) and \
+                 (state["tab"] == "all" or s in cfg["favs"])
+            items["s_" + s].Visible = ok
+            items["s_" + s].Text = label(s)
+            shown += ok
+        items["status"].Text = "%d of %d styles" % (shown, len(styles))
+
+    def read_cfg():
+        cfg.update({k: items[k].Text.strip('" ') for k in
+                    ("audio", "footage", "secs", "fps", "size", "sfx", "sfx2", "overlays",
+                     "d_all", "d_impact", "d_gear", "d_riser", "cuts")})
+        with open(CFG, "w") as f:
+            json.dump(cfg, f)
+        if not os.path.isfile(cfg["audio"]) or not os.path.exists(cfg["footage"].split(";")[0].strip('" ')):
+            items["status"].Text = "Set valid song and footage paths first"
+            return False
+        return True
+
+    def run(style, reroll=False, queue=0):
+        try:
+            if not read_cfg():
+                return
+            if style is None:
+                style = random.choice(styles)
+            state["last"] = style
+            dry = bool(items["dry"].Checked)
+            n = max(1, queue)
+            for i in range(n):
+                keep = state.get("seed") if reroll else None
+                print("Kinetic: building", style)
+                items["status"].Text = "Building %s%s..." % (style, " %d/%d" % (i + 1, n) if queue else "")
+                seed, note = build_and_import(cfg, style, keep_seed=keep, lock=items["lock"].Text.strip(), dry=dry)
+                state["seed"] = seed
+                if queue and not dry:
+                    resolve_adapter.queue_render("Kinetic_%s_%d" % (style, seed),
+                                                 os.path.join(REPO, "out", "renders"),
+                                                 start=bool(items["now"].Checked) and i == n - 1)
+            items["status"].Text = "Done: %s (seed %d). %s" % (style, state["seed"], note)
+        except BaseException as e:  # kinetic_cli may call sys.exit on bad input
+            import traceback
+            traceback.print_exc()
+            items["status"].Text = "Error: %s" % e
+
+    def on_save(ev):
+        try:
+            from kinetic_timeline import save_style
+            if not state.get("last") or not state.get("seed"):
+                items["status"].Text = "Build something first, then save it"
+                return
+            p = save_style(items["sname"].Text, state["last"], state["seed"])
+            items["status"].Text = "Saved style: %s (reopen hub to see it)" % os.path.basename(p)
+        except BaseException as e:
+            items["status"].Text = "Error: %s" % e
+
+    def set_tab(t):
+        state["tab"] = t
+        refresh()
+
+    def toggle_fav(ev):
+        s = state["last"]
+        if s:
+            cfg["favs"] = [f for f in cfg["favs"] if f != s] if s in cfg["favs"] else cfg["favs"] + [s]
+            with open(CFG, "w") as f:
+                json.dump(cfg, f)
+            refresh()
+
+    def on_search(ev):
+        state["q"] = items["search"].Text.strip().lower()
+        refresh()
+
+    for s in styles:
+        setattr(getattr(win.On, "s_" + s), "Clicked", (lambda name: lambda ev: run(name))(s))
+    win.On.t_all.Clicked = lambda ev: set_tab("all")
+    win.On.t_fav.Clicked = lambda ev: set_tab("fav")
+    win.On.random.Clicked = lambda ev: run(None)
+    win.On.fav.Clicked = toggle_fav
+    win.On.reroll.Clicked = lambda ev: run(state.get("last") or random.choice(styles), reroll=True)
+    win.On.save.Clicked = on_save
+    win.On.queue.Clicked = lambda ev: run(state.get("last") or random.choice(styles),
+                                          queue=int(items["qn"].Text or 3))
+    win.On.search.TextChanged = on_search
+    win.On.kin.Close = lambda ev: disp.ExitLoop()
+    win.Show()
+    disp.RunLoop()
+    win.Hide()
+
+
+main()

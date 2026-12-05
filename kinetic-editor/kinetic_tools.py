@@ -1,0 +1,510 @@
+"""Extra DaVinci Resolve tools (Workspace > Scripts > Edit > "Kinetic - ...").
+
+    python kinetic_tools.py install     # writes one launcher per tool into Resolve's Scripts\\Edit folder
+
+Tools: beats (beat markers), silence (silence remover), social (multi-format export), shuffle (clip
+shuffler), organize (media-pool organizer), proxy (proxy batch), ramp (speed ramp applier).
+Every tool opens a small purple window; pure logic lives in plain functions so it can be unit-tested.
+"""
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = os.path.join(os.path.expanduser("~"), ".kinetic_tools.json")
+NOWIN = 0x08000000 if os.name == "nt" else 0
+
+SOCIAL = {"ig_post": ("Instagram post 4:5", 1080, 1350), "reel": ("Reel / TikTok / Short 9:16", 1080, 1920),
+          "square": ("Square 1:1", 1080, 1080), "wide": ("YouTube 16:9", 1920, 1080)}
+RAMPS = {"slowmo_dip": [[0, 1.0], [0.3, 0.2], [0.7, 0.2], [1, 1.0]],
+         "freeze_hit": [[0, 1.5], [0.5, 0.08], [1, 1.5]],
+         "speed_up": [[0, 1.0], [1, 3.0]],
+         "slow_in": [[0, 0.25], [1, 1.5]],
+         "punch_out": [[0, 1.0], [0.6, 1.0], [1, 4.0]]}
+
+_env = {}
+
+
+def env(resolve, fusion, bmd):
+    _env.update(resolve=resolve, fusion=fusion, bmd=bmd)
+
+
+# ---------------------------------------------------------------- pure helpers
+
+def silence_ranges(text):
+    """Parse ffmpeg silencedetect output into [(start, end)] seconds (open end = None)."""
+    out, start = [], None
+    for line in text.splitlines():
+        m = re.search(r"silence_start: (-?[\d.]+)", line)
+        if m:
+            start = max(0.0, float(m.group(1)))
+            continue
+        m = re.search(r"silence_end: ([\d.]+)", line)
+        if m and start is not None:
+            out.append((start, float(m.group(1))))
+            start = None
+    if start is not None:
+        out.append((start, None))
+    return out
+
+
+def keep_ranges(lo, hi, silences, pad=0.08, min_keep=0.15):
+    """Ranges of [lo, hi] seconds that remain after cutting silences (each keeps `pad` of air)."""
+    keeps, cur = [], lo
+    for s, e in silences:
+        e = hi if e is None else e
+        s2, e2 = s + pad, e - pad
+        if e2 <= s2 or e2 < lo or s2 > hi:
+            continue
+        if s2 > cur:
+            keeps.append((cur, min(s2, hi)))
+        cur = max(cur, e2)
+    if cur < hi:
+        keeps.append((cur, hi))
+    return [(a, b) for a, b in keeps if b - a >= min_keep]
+
+
+def beat_picks(beats, onsets, every=1, include_onsets=False):
+    """[(seconds, kind)] to mark: every Nth beat (downbeats get 'bar'), optionally extra onsets."""
+    every = max(1, int(every))
+    marks = [(t, "bar" if i % (4 * every) == 0 else "beat") for i, t in enumerate(beats) if i % every == 0]
+    if include_onsets:
+        marks += [(t, "hit") for t in onsets if all(abs(t - b) > 0.06 for b in beats)]
+    return sorted(marks)
+
+
+def bin_path(props, mode="type+orientation"):
+    """Media-pool bin path for a clip's properties, e.g. ['Video', 'Vertical']."""
+    typ = props.get("Type", "") or ""
+    if "Audio" in typ and "Video" not in typ:
+        return ["Audio"]
+    if "Still" in typ or "Image" in typ:
+        return ["Stills"]
+    head = "Video"
+    part = mode.split("+")[-1]
+    if part == "length":
+        try:
+            secs = float(props.get("Frames", 0)) / float(props.get("FPS", 24) or 24)
+        except ValueError:
+            secs = 0
+        return [head, "Short (under 2s)" if secs < 2 else "Medium (2-10s)" if secs < 10 else "Long (10s+)"]
+    if part == "date":
+        d = str(props.get("Date Created", "") or "")[:10].replace(" ", "")
+        return [head, d or "Unknown date"]
+    m = re.match(r"(\d+)\s*x\s*(\d+)", str(props.get("Resolution", "")))
+    if not m:
+        return [head, "Unknown size"]
+    w, h = int(m.group(1)), int(m.group(2))
+    return [head, "Vertical" if h > w else "Horizontal" if w > h else "Square"]
+
+
+def pick_ramp(name, custom=None):
+    if custom:
+        return custom
+    return RAMPS.get(name, RAMPS["slowmo_dip"])
+
+
+# ---------------------------------------------------------------- Resolve helpers
+
+def R():
+    return _env["resolve"]
+
+
+def _project():
+    return R().GetProjectManager().GetCurrentProject()
+
+
+def _fps(tl):
+    try:
+        return float(tl.GetSetting("timelineFrameRate"))
+    except (TypeError, ValueError):
+        return 24.0
+
+
+def _unique(project, base):
+    names = set()
+    for i in range(1, (project.GetTimelineCount() or 0) + 1):
+        names.add(project.GetTimelineByIndex(i).GetName())
+    n, name = 1, base
+    while name in names:
+        n += 1
+        name = "%s %d" % (base, n)
+    return name
+
+
+def _path(item):
+    mpi = item.GetMediaPoolItem()
+    return (mpi.GetClipProperty("File Path") if mpi else "") or ""
+
+
+def _src_start(item):
+    try:
+        v = item.GetSourceStartFrame()
+        if v is not None:
+            return int(v)
+    except Exception:
+        pass
+    return int(item.GetLeftOffset() or 0)
+
+
+def _video_items(tl, track=1):
+    return sorted(tl.GetItemListInTrack("video", track) or [], key=lambda i: i.GetStart())
+
+
+def _need_tl():
+    project = _project()
+    tl = project.GetCurrentTimeline() if project else None
+    if not tl:
+        raise RuntimeError("Open a timeline first")
+    return project, tl
+
+
+def _ffmpeg_text(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN,
+                       universal_newlines=True, errors="replace")
+    return p.returncode, p.stdout
+
+
+# ---------------------------------------------------------------- tools
+
+def tool_beats(v):
+    sys.path.insert(0, HERE)
+    from kinetic_audio import analyze
+    project, tl = _need_tl()
+    fps = _fps(tl)
+    best = None
+    for t in range(1, (tl.GetTrackCount("audio") or 0) + 1):
+        for it in tl.GetItemListInTrack("audio", t) or []:
+            if _path(it) and (best is None or it.GetDuration() > best.GetDuration()):
+                best = it
+    if best is None:
+        raise RuntimeError("No audio clip with a file on the timeline")
+    a = analyze(_path(best), bpm=float(v["bpm"]) if v.get("bpm") else None)
+    left = (best.GetLeftOffset() or 0) / fps
+    start, end = best.GetStart(), best.GetEnd()
+    if v.get("clear") == "yes":
+        tl.DeleteMarkersByColor("Blue")
+        tl.DeleteMarkersByColor("Red")
+        tl.DeleteMarkersByColor("Yellow")
+    n = 0
+    colors = {"bar": "Red", "beat": "Blue", "hit": "Yellow"}
+    for sec, kind in beat_picks(a["beats"], a["onsets"], int(v.get("every") or 1), v.get("onsets") == "yes"):
+        frame = start + int(round((sec - left) * fps))
+        if start <= frame < end and tl.AddMarker(frame, colors[kind], kind, "%.2fs" % sec, 1):
+            n += 1
+    return "Added %d markers at %.1f BPM (red = bar, blue = beat, yellow = extra hit)" % (n, a["bpm"])
+
+
+def tool_silence(v):
+    project, tl = _need_tl()
+    pool = project.GetMediaPool()
+    fps = _fps(tl)
+    thresh, mind = v.get("db") or "-35", float(v.get("min") or 0.4)
+    segs = []
+    for it in _video_items(tl):
+        mpi, path = it.GetMediaPoolItem(), _path(it)
+        if not mpi or not path:
+            continue
+        cfps = float(mpi.GetClipProperty("FPS") or fps)
+        lo = _src_start(it) / cfps
+        hi = lo + it.GetDuration() / fps
+        _, log = _ffmpeg_text(["ffmpeg", "-nostats", "-i", path, "-vn", "-af",
+                               "silencedetect=n=%sdB:d=%s" % (thresh, mind), "-f", "null", "-"])
+        for a, b in keep_ranges(lo, hi, silence_ranges(log), float(v.get("pad") or 0.08)):
+            segs.append({"mediaPoolItem": mpi, "startFrame": int(round(a * cfps)),
+                         "endFrame": max(int(round(a * cfps)) + 1, int(round(b * cfps)) - 1)})
+    if not segs:
+        raise RuntimeError("Nothing to keep (or ffmpeg is not on PATH)")
+    new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " no silence"))
+    project.SetCurrentTimeline(new)
+    if not pool.AppendToTimeline(segs):
+        raise RuntimeError("Could not append the trimmed clips")
+    return "Built '%s' from %d speech segments (original untouched)" % (new.GetName(), len(segs))
+
+
+def tool_social(v):
+    project, tl = _need_tl()
+    outdir = v.get("out") or os.path.join(HERE, "out", "social")
+    os.makedirs(outdir, exist_ok=True)
+    wanted = [k for k in SOCIAL if v.get(k, "yes") != "no"]
+    base = tl.GetName()
+    done = []
+    for k in wanted:
+        label, w, h = SOCIAL[k]
+        dup = tl.DuplicateTimeline("%s %dx%d" % (base, w, h))
+        if not dup:
+            continue
+        for key, val in (("useCustomSettings", "1"), ("timelineResolutionWidth", str(w)),
+                         ("timelineResolutionHeight", str(h)), ("timelineOutputResolutionWidth", str(w)),
+                         ("timelineOutputResolutionHeight", str(h))):
+            dup.SetSetting(key, val)
+        project.SetCurrentTimeline(dup)
+        project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": os.path.abspath(outdir),
+                                   "CustomName": "%s_%dx%d" % (base, w, h), "FormatWidth": w, "FormatHeight": h})
+        job = project.AddRenderJob()
+        if job:
+            done.append(job)
+    project.SetCurrentTimeline(tl)
+    if v.get("start") == "yes" and done:
+        project.StartRendering(done)
+    return "Queued %d render jobs (%s) -> %s" % (len(done), ", ".join(SOCIAL[k][0] for k in wanted), outdir)
+
+
+def tool_shuffle(v):
+    project, tl = _need_tl()
+    pool = project.GetMediaPool()
+    rng = random.Random(int(v["seed"]) if v.get("seed") else None)
+    pool_clips = [c for c in (pool.GetCurrentFolder().GetClipList() or [])
+                  if "Video" in (c.GetClipProperty("Type") or "") and "Timeline" not in (c.GetClipProperty("Type") or "")]
+    if not pool_clips:
+        raise RuntimeError("No video clips in the current media-pool folder")
+    items = _video_items(tl)
+    if not items:
+        raise RuntimeError("Nothing on video track 1")
+    new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " shuffle"))
+    project.SetCurrentTimeline(new)
+    shift = new.GetStartFrame() - tl.GetStartFrame()
+    fps = _fps(tl)
+    segs = []
+    for it in items:
+        dur = it.GetDuration()
+        ok = [c for c in pool_clips if int(c.GetClipProperty("Frames") or 0) > dur + 1]
+        if not ok:
+            continue
+        c = rng.choice(ok)
+        a = rng.randrange(0, int(c.GetClipProperty("Frames")) - dur)
+        segs.append({"mediaPoolItem": c, "startFrame": a, "endFrame": a + dur - 1, "mediaType": 1,
+                     "trackIndex": 1, "recordFrame": it.GetStart() + shift})
+    if not pool.AppendToTimeline(segs):
+        raise RuntimeError("Could not build the shuffled timeline")
+    return "Built '%s': same %d cut lengths, new footage" % (new.GetName(), len(segs))
+
+
+def tool_organize(v):
+    project = _project()
+    if not project:
+        raise RuntimeError("Open a project first")
+    pool = project.GetMediaPool()
+    root = pool.GetCurrentFolder()
+    mode = v.get("mode") or "type+orientation"
+    folders, groups = {}, {}
+    for c in root.GetClipList() or []:
+        props = c.GetClipProperty() or {}
+        if "Timeline" in (props.get("Type") or ""):
+            continue
+        groups.setdefault(tuple(bin_path(props, mode)), []).append(c)
+    moved = 0
+    for path, clips in sorted(groups.items()):
+        parent = root
+        for i in range(len(path)):
+            key = path[:i + 1]
+            if key not in folders:
+                folders[key] = pool.AddSubFolder(parent, path[i]) or parent
+            parent = folders[key]
+        if v.get("rename") and path[0] == "Video":
+            for n, c in enumerate(sorted(clips, key=lambda x: x.GetName()), 1):
+                c.SetClipProperty("Clip Name", "%s_%03d" % (v["rename"], n))
+        if pool.MoveClips(clips, parent):
+            moved += len(clips)
+    pool.SetCurrentFolder(root)
+    return "Sorted %d clips into %d bins" % (moved, len(folders))
+
+
+def tool_proxy(v):
+    project = _project()
+    if not project:
+        raise RuntimeError("Open a project first")
+    pool = project.GetMediaPool()
+    outdir = v.get("out") or os.path.join(HERE, "out", "proxies")
+    os.makedirs(outdir, exist_ok=True)
+    width = int(v.get("width") or 960)
+    h264 = (v.get("codec") or "prores") == "h264"
+    made = linked = skipped = 0
+    for c in pool.GetCurrentFolder().GetClipList() or []:
+        props = c.GetClipProperty() or {}
+        src = props.get("File Path") or ""
+        if "Video" not in (props.get("Type") or "") or not os.path.isfile(src):
+            continue
+        dst = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + ("_proxy.mp4" if h264 else "_proxy.mov"))
+        if not os.path.isfile(dst):
+            codec = (["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
+                     if h264 else ["-c:v", "prores_ks", "-profile:v", "0", "-c:a", "pcm_s16le"])
+            rc, _ = _ffmpeg_text(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", "scale=%d:-2" % width, "-map", "0:v:0",
+                                  "-map", "0:a?"] + codec + [dst])
+            if rc != 0:
+                skipped += 1
+                continue
+            made += 1
+        if c.LinkProxyMedia(dst):
+            linked += 1
+    return "Proxies made: %d, linked: %d, failed: %d  (switch Playback > Proxy Mode to use them)" % (made, linked, skipped)
+
+
+def tool_ramp(v):
+    sys.path.insert(0, HERE)
+    from kinetic_timeline import Clip, Source, Timeline, source_frames
+    from kinetic_export import to_fcpxml
+    project, tl = _need_tl()
+    pool = project.GetMediaPool()
+    fps = _fps(tl)
+    keys = pick_ramp(v.get("curve") or "slowmo_dip")
+    ease, mode = v.get("ease") or "ease_in_out", v.get("mode") or "marked"
+    every = max(1, int(v.get("every") or 3))
+    color = (v.get("color") or "Orange").lower()
+    base = tl.GetStartFrame()
+    sources, index, clips = [], {}, []
+    items = _video_items(tl)
+    for n, it in enumerate(items):
+        mpi, path = it.GetMediaPoolItem(), _path(it)
+        if not mpi or not path:
+            continue
+        total = int(mpi.GetClipProperty("Frames") or 0)
+        if path not in index:
+            index[path] = len(sources)
+            res = str(mpi.GetClipProperty("Resolution") or "0x0").split("x")
+            sources.append(Source(path, total / fps, os.path.basename(path), 0.0, int(res[0]), int(res[1])))
+        dur, s_in = it.GetDuration(), _src_start(it)
+        marked = any((m.get("color") or "").lower() == color for m in (it.GetMarkers() or {}).values())
+        ramp = mode == "all" or (mode == "nth" and n % every == every - 1) or (mode == "marked" and marked)
+        clip = Clip(index[path], s_in, dur, it.GetStart() - base, dur)
+        if ramp:
+            sd = source_frames(keys, ease, dur)
+            if sd <= total:
+                clip.src_dur, clip.src_in = sd, max(0, min(s_in, total - sd))
+                clip.speed_keys, clip.ease = keys, ease
+                clip.motion_blur = v.get("blur", "yes") == "yes"
+                clip.tag = "ramp"
+        clips.append(clip)
+    if not clips:
+        raise RuntimeError("No usable clips on video track 1")
+    ramped = sum(1 for c in clips if c.speed_keys)
+    if not ramped:
+        raise RuntimeError("No clips matched (mode '%s'; mark clips with a %s marker or pick 'every Nth')" % (mode, color))
+    w, h = int(tl.GetSetting("timelineResolutionWidth") or 1920), int(tl.GetSetting("timelineResolutionHeight") or 1080)
+    model = Timeline(fps, w, h, "ramp", 0.0, max(c.rec_out for c in clips), sources, clips, [], {}, 0.0, 0.0, [])
+    name = _unique(project, tl.GetName() + " ramped")
+    outdir = os.path.join(HERE, "out", "ramp")
+    os.makedirs(outdir, exist_ok=True)
+    new = None
+    for level in (2, 1, 0):
+        path = os.path.join(outdir, "ramp_L%d.fcpxml" % level)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(to_fcpxml(model, name, level))
+        new = pool.ImportTimelineFromFile(path, {"timelineName": name})
+        if new:
+            break
+    if not new:
+        raise RuntimeError("Resolve rejected the ramped timeline")
+    project.SetCurrentTimeline(new)
+    return "Built '%s' with %d speed ramps (%s, %s)" % (name, ramped, v.get("curve") or "slowmo_dip", ease)
+
+
+# name -> (window title, [(key, label, default)], function)
+TOOLS = {
+    "beats": ("Beat Markers", [("every", "Mark every Nth beat", "1"), ("onsets", "Also mark extra hits (yes/no)", "no"),
+                               ("clear", "Clear old beat markers first (yes/no)", "yes"),
+                               ("bpm", "BPM (blank = detect)", "")], tool_beats),
+    "silence": ("Silence Remover", [("db", "Silence threshold dB", "-35"), ("min", "Shortest silence to cut (sec)", "0.4"),
+                                    ("pad", "Air to keep around speech (sec)", "0.08")], tool_silence),
+    "social": ("Social Export Pack", [("out", "Output folder", ""), ("ig_post", "Instagram post 1080x1350 (yes/no)", "yes"),
+                                      ("reel", "Reel/TikTok 1080x1920 (yes/no)", "yes"), ("square", "Square 1080x1080 (yes/no)", "yes"),
+                                      ("wide", "YouTube 1920x1080 (yes/no)", "yes"), ("start", "Start rendering now (yes/no)", "no")],
+               tool_social),
+    "shuffle": ("Clip Shuffler", [("seed", "Seed (blank = random)", "")], tool_shuffle),
+    "organize": ("Media Organizer", [("mode", "Sort: type+orientation / type+length / type+date", "type+orientation"),
+                                     ("rename", "Rename video clips with prefix (blank = no)", "")], tool_organize),
+    "proxy": ("Proxy Batch", [("out", "Proxy folder", ""), ("width", "Proxy width", "960"),
+                              ("codec", "Codec: prores / h264", "prores")], tool_proxy),
+    "ramp": ("Speed Ramp Applier", [("mode", "Apply to: marked / nth / all", "marked"),
+                                    ("color", "Marker colour for 'marked'", "Orange"), ("every", "Every Nth clip for 'nth'", "3"),
+                                    ("curve", "Curve: " + " / ".join(RAMPS), "slowmo_dip"),
+                                    ("ease", "Ease: linear / ease_in / ease_out / ease_in_out / expo", "ease_in_out"),
+                                    ("blur", "Motion blur flag (yes/no)", "yes")], tool_ramp),
+}
+
+CSS = """
+QWidget { background-color: #120a1c; color: #c9a7f5; font-family: Segoe UI; font-size: 12px; }
+QLabel#title { color: #c084fc; font-size: 20px; font-weight: 900; }
+QLineEdit { background-color: #1b1129; border: 1px solid #3b2457; border-radius: 8px; padding: 5px 8px; color: #e9d5ff; }
+QPushButton { background-color: #1b1129; border: 1px solid #a855f7; border-radius: 10px; padding: 9px; color: #e9d5ff; font-weight: bold; }
+"""
+
+
+def _load():
+    try:
+        with open(CFG, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def run(key):
+    title, fields, fn = TOOLS[key]
+    saved = _load().get(key, {})
+    ui = _env["fusion"].UIManager
+    disp = _env["bmd"].UIDispatcher(ui)
+    rows = []
+    for k, label, default in fields:
+        rows.append(ui.Label({"Text": label, "Weight": 0}))
+        rows.append(ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0}))
+    win = disp.AddWindow({"ID": "kt_" + key, "WindowTitle": "KINETIC - " + title, "StyleSheet": CSS,
+                          "Geometry": [300, 200, 520, 150 + 56 * len(fields)]}, [
+        ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": title.upper(), "Weight": 0})] + rows + [
+            ui.Button({"ID": "go", "Text": "RUN", "Weight": 0}),
+            ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
+    items = win.GetItems()
+
+    def go(ev):
+        vals = {k: items["f_" + k].Text.strip() for k, _, _ in fields}
+        data = _load()
+        data[key] = vals
+        with open(CFG, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        items["status"].Text = "Working..."
+        try:
+            items["status"].Text = fn(vals)
+        except Exception as e:  # shown to the user instead of a silent failure
+            items["status"].Text = "Error: %s" % e
+        print(items["status"].Text)
+
+    win.On.go.Clicked = go
+    win.On["kt_" + key].Close = lambda ev: disp.ExitLoop()
+    win.Show()
+    disp.RunLoop()
+    win.Hide()
+
+
+def scripts_dir():
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Application Support", "Blackmagic Design", "DaVinci Resolve",
+                            "Fusion", "Scripts", "Edit")
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA", home), "Blackmagic Design", "DaVinci Resolve", "Support",
+                            "Fusion", "Scripts", "Edit")
+    return os.path.join(home, ".local", "share", "DaVinciResolve", "Fusion", "Scripts", "Edit")
+
+
+def install():
+    import shutil
+    dest = scripts_dir()
+    os.makedirs(dest, exist_ok=True)
+    with open(os.path.join(os.path.expanduser("~"), ".kinetic_repo"), "w", encoding="utf-8") as f:
+        f.write(HERE)
+    shutil.copyfile(os.path.join(HERE, "Kinetic Edit.py"), os.path.join(dest, "Kinetic Edit.py"))
+    for key, (title, _, _) in TOOLS.items():
+        code = ('import sys\nsys.path.insert(0, r"%s")\nimport kinetic_tools as kt\n'
+                'kt.env(resolve, fusion, bmd)  # noqa: F821\nkt.run("%s")\n') % (HERE, key)
+        with open(os.path.join(dest, "Kinetic - %s.py" % title), "w", encoding="utf-8") as f:
+            f.write(code)
+    print("Installed the hub + %d tools into %s" % (len(TOOLS), dest))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["install"]:
+        install()
+    else:
+        print(__doc__)

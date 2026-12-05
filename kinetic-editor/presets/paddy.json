@@ -1,0 +1,36 @@
+{
+  "base": "festival",
+  "name": "paddy",
+  "palette": ["warm_orange", "mono_hc", "golden_hour", "teal_orange"],
+  "drum": ["break", "trap", "roll"],
+  "crash_prob": 0.3,
+  "whip_prob": 0.2,
+  "sfx_layers": 4,
+  "sound": "paddy",
+  "rhythm": "golden",
+  "phrase_beats": [4, 5, 6, 5, 8, 5, 6],
+  "burst_len": [1, 3],
+  "burst_fx": ["invert", "flash", "rgb_split", "dirblur", "hue", "scurve", "bw"],
+  "min_hold": 20,
+  "burst_shares": [0.146, 0.236],
+  "max_burst_frames": 14,
+  "ramp_prob": 0.5,
+  "ramp_min_frames": 20,
+  "ramp_keys": [[0, 0.6], [0.3, 0.25], [0.7, 0.25], [1, 0.7]],
+  "ramp_shapes": [
+    [[0, 1.0], [0.25, 0.25], [0.75, 0.3], [1, 0.6]],
+    [[0, 0.5], [0.4, 0.2], [0.8, 0.35], [1, 0.8]],
+    [[0, 0.7], [0.5, 0.3], [1, 0.5]],
+    [[0, 1.0], [0.2, 0.4], [0.6, 0.2], [1, 0.45]]
+  ],
+  "hold_speed": [0.4, 0.75],
+  "ramp_ease": "ease_in_out",
+  "motion_blur": true,
+  "punch_on_downbeat": true,
+  "sfx_prob": 1.0,
+  "riser_beats": 2,
+  "grade": {"lut": "", "contrast": 1.35, "saturation": 1.35, "temperature": 8},
+  "grain": 0.45,
+  "overlays": ["scratches"]
+}
+

@@ -1,0 +1,13 @@
+{
+  "base": "kinetic",
+  "name": "glitch",
+  "palette": ["neon_purple", "acid", "cold_blue"],
+  "drum": ["stutter", "dnb"],
+  "stutter_prob": 0.7,
+  "stutter_len": [2, 3],
+  "stutter_repeats": [3, 6],
+  "transitions": {"shake": 4, "invert": 2, "flash": 2, "punch": 1},
+  "energy": [0.6, 1.0, 1.3],
+  "phrase_bars": 2,
+  "overlays": ["scratches", "rgb_split"]
+}

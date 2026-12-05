@@ -1,0 +1,206 @@
+"""DaVinci Resolve adapter.
+
+Run from Resolve:  Workspace > Scripts > (copy this file + kinetic_*.py into the Scripts folder),
+or externally with Resolve running and scripting enabled (Preferences > General > External scripting).
+
+  python resolve_adapter.py kinetic_edit.json [kinetic_edit.fcpxml]
+
+Strategy: import the FCPXML (carries cuts, stutters, speed ramps with easing) and then use the
+Resolve API for what FCPXML cannot carry: SFX/FX markers, per-clip punch zoom, LUT, letterbox crop,
+motion estimation settings. Film grain / flash / invert / shake have no scripting API in Resolve:
+the markers tell you where to drop Fusion/OFX effects (or use ae_kinetic_overlay.jsx).
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kinetic_timeline import Timeline  # noqa: E402
+from kinetic_lut import FX_LUT_KINDS, lut_for  # noqa: E402
+
+MARKER_COLORS = {"impact": "Red", "hit": "Red", "riser": "Yellow", "glitch": "Purple",
+                 "whoosh": "Cyan", "gear": "Green"}
+
+
+def get_resolve():
+    try:
+        return resolve  # noqa: F821  (injected when run inside Resolve)
+    except NameError:
+        import DaVinciResolveScript as dvr  # type: ignore
+        return dvr.scriptapp("Resolve")
+
+
+def add_song(project, pool, timeline, audio, start):
+    """Put the song on the first free audio track at the timeline start."""
+    if not audio or not os.path.isfile(audio):
+        return False
+    items = pool.ImportMedia([os.path.abspath(audio)])
+    if not items:
+        return False
+    tracks = timeline.GetTrackCount("audio") or 1
+    track = _ensure_audio_tracks(timeline, tracks + 1)
+    ok = pool.AppendToTimeline([{"mediaPoolItem": items[0], "mediaType": 2, "trackIndex": track,
+                                 "recordFrame": start, "startFrame": 0}])
+    if not ok:
+        ok = pool.AppendToTimeline([{"mediaPoolItem": items[0], "mediaType": 2, "recordFrame": start}])
+    return bool(ok)
+
+
+def _ensure_audio_tracks(timeline, n):
+    while (timeline.GetTrackCount("audio") or 0) < n:
+        if not timeline.AddTrack("audio", "stereo"):
+            break
+    return timeline.GetTrackCount("audio") or 0
+
+
+def add_sfx(timeline, pool, tl, start, bed=None):
+    """Drop the pre-mixed SFX bed (sfx_bed.wav) on its own audio track at the timeline start."""
+    if not tl.sfx_clips:
+        return 0
+    if not bed or not os.path.isfile(bed):
+        print("No sfx_bed.wav found (ffmpeg missing or mix failed) - SFX not added")
+        return 0
+    return len(tl.sfx_clips) if add_song(None, pool, timeline, bed, start) else 0
+
+
+def import_sfx_bin(pool, tl, bed=None, sfx_dir=None, limit=300):
+    """Create a 'Kinetic SFX' bin in the media pool holding the sounds used (and the bed),
+    plus extra files from the SFX folder so they can be dragged in by hand."""
+    files = [s["file"] for s in tl.sfx_clips]
+    if sfx_dir:
+        from kinetic_extras import scan_media, split_dirs
+        for d in split_dirs(sfx_dir):
+            files += scan_media(d, (".wav", ".mp3", ".aif", ".aiff", ".flac"))
+    seen, paths = set(), []
+    for f in ([bed] if bed and os.path.isfile(bed) else []) + files:
+        f = os.path.abspath(f)
+        if f not in seen and os.path.isfile(f):
+            seen.add(f)
+            paths.append(f)
+    paths = paths[:limit]
+    if not paths:
+        return 0
+    root = pool.GetRootFolder()
+    folder = pool.AddSubFolder(root, "Kinetic SFX")
+    if folder:
+        pool.SetCurrentFolder(folder)
+    items = pool.ImportMedia(paths) or []
+    if folder:
+        pool.SetCurrentFolder(root)
+    return len(items)
+
+
+def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None):
+    tl = Timeline.load(json_path)
+    xml_path = xml_path or os.path.splitext(json_path)[0] + ".fcpxml"
+    r = get_resolve()
+    pm = r.GetProjectManager()
+    project = pm.GetCurrentProject()
+    pool = project.GetMediaPool()
+    existing = {project.GetTimelineByIndex(i).GetName() for i in range(1, project.GetTimelineCount() + 1)}
+    name = name or "Kinetic Edit"
+    base, n = name, 2
+    while name in existing:  # Resolve rejects imports whose timeline name already exists
+        name = "%s %d" % (base, n)
+        n += 1
+    stem = os.path.splitext(xml_path)[0]
+    timeline = None
+    for cand in (xml_path, stem + "_lite1.fcpxml", stem + "_lite0.fcpxml"):
+        if os.path.isfile(cand):
+            timeline = pool.ImportTimelineFromFile(os.path.abspath(cand), {"timelineName": name})
+            if timeline:
+                if cand != xml_path:
+                    print("Imported fallback %s (full FCPXML was rejected)" % os.path.basename(cand))
+                break
+    if not timeline:
+        edl = stem + ".edl"
+        if os.path.isfile(edl):
+            timeline = pool.ImportTimelineFromFile(os.path.abspath(edl), {"timelineName": name,
+                                                   "importSourceClips": True})
+    if not timeline:
+        raise RuntimeError("Timeline import failed (tried FCPXML full/lite and EDL): %s" % xml_path)
+    project.SetCurrentTimeline(timeline)
+    start = timeline.GetStartFrame()
+    for t in range(1, (timeline.GetTrackCount("audio") or 0) + 1):  # footage's own audio stays silent
+        try:
+            timeline.SetTrackEnable("audio", t, False)
+        except Exception:
+            pass
+    if audio:
+        print("Song added to timeline" if add_song(project, pool, timeline, audio, start)
+              else "Could not add the song automatically - drag it onto an audio track")
+
+    n_sfx = add_sfx(timeline, pool, tl, start, os.path.join(os.path.dirname(os.path.abspath(xml_path)), "sfx_bed.wav"))
+    try:
+        n_bin = import_sfx_bin(pool, tl, os.path.join(os.path.dirname(os.path.abspath(xml_path)), "sfx_bed.wav"), sfx_dir)
+        print("Kinetic SFX bin: %d files in media pool" % n_bin)
+    except Exception as e:
+        print("SFX bin failed:", e)
+    if tl.sfx_clips:
+        print("SFX placed: %d of %d" % (n_sfx, len(tl.sfx_clips)))
+    for m in tl.markers:
+        timeline.AddMarker(start + m.frame, MARKER_COLORS.get(m.name, "Blue"), "SFX " + m.name,
+                           "auto-placed by kinetic-editor", max(1, m.dur), "kinetic")
+
+    items = timeline.GetItemListInTrack("video", 1) or []
+    lut = tl.grade.get("lut")
+    crop = 0
+    baked = 0
+    lutdir = os.path.join(os.path.dirname(os.path.abspath(xml_path)), "luts")
+    if tl.letterbox:
+        crop = max(0, int((tl.height - tl.width / tl.letterbox) / 2))
+    for item in items:
+        rec = item.GetStart() - start
+        lut_done = False
+        for c in tl.clips:
+            if c.rec_in == rec:
+                for e in c.effects:
+                    timeline.AddMarker(start + c.rec_in + e.offset, "Green", "FX " + e.kind,
+                                       str(e.params), max(1, e.dur), "kinetic")
+                    if e.kind == "punch":
+                        z = e.params.get("scale", 1.1)
+                        item.SetProperty("ZoomX", z)
+                        item.SetProperty("ZoomY", z)
+                if c.speed_keys and c.motion_blur:
+                    item.SetProperty("RetimeProcess", 3)  # optical flow
+                    item.SetProperty("MotionEstimation", 4)
+                fx = next((e for e in c.effects if e.kind in FX_LUT_KINDS), None)
+                lpath = lut_for(lutdir, c.palette, fx.kind if fx else "", fx.params if fx else None)
+                if lpath:
+                    item.SetLUT(1, lpath)
+                    baked += 1
+                    lut_done = True
+                break
+        if crop:
+            item.SetProperty("CropTop", crop)
+            item.SetProperty("CropBottom", crop)
+        if lut and os.path.exists(lut) and not lut_done:
+            item.SetLUT(1, os.path.abspath(lut))
+    for o in tl.overlay_clips:
+        timeline.AddMarker(start + o["frame"], "Pink", "OVERLAY " + os.path.basename(o["file"]),
+                           "opacity %s - Screen/Add blend" % o.get("opacity", 1), max(1, o["dur"]), "kinetic")
+    summary = "Applied: %d clips (%d LUT looks), %d markers, letterbox crop %dpx. Grain: see README." \
+              % (len(items), baked, len(tl.markers), crop)
+    if tl.sfx_clips:
+        summary += " SFX %d/%d." % (n_sfx, len(tl.sfx_clips))
+    print(summary)
+    return summary
+
+
+def queue_render(name, outdir, start=False):
+    """Add the current timeline to Resolve's render queue (optionally start rendering)."""
+    r = get_resolve()
+    project = r.GetProjectManager().GetCurrentProject()
+    os.makedirs(outdir, exist_ok=True)
+    project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": os.path.abspath(outdir),
+                               "CustomName": name})
+    job = project.AddRenderJob()
+    if start and job:
+        project.StartRendering([job])
+    return job
+
+
+if __name__ == "__main__":
+    # Inside Resolve there are no CLI args: set KINETIC_JSON, or it falls back to out/kinetic_edit.json.
+    _here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    _default = os.path.join(_here, "out", "kinetic_edit.json")
+    apply(*(sys.argv[1:3] or [os.environ.get("KINETIC_JSON", _default), os.environ.get("KINETIC_XML")]))

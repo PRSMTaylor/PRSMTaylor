@@ -1,0 +1,81 @@
+# Kinetic Editor
+
+Beat-synced **kinetic + cinematic** edit generator. Audio in â†’ timeline out (JSON / EDL / FCPXML / marker CSV) â†’ import into Resolve or Premiere; adapter scripts add speed ramps, FX markers, SFX markers, letterbox, LUT and grain.
+
+Pure Python 3.8+ standard library (no dependencies). Audio input is WAV
+(`ffmpeg -i song.mp3 -ac 1 -ar 22050 song.wav` to convert).
+
+## Quick start
+
+```
+python kinetic_cli.py analyze song.wav
+python kinetic_cli.py build song.wav -s shotA.mp4:12.5 -s shotB.mp4:30 -p hybrid --fps 24 -o out
+python -m unittest test_kinetic -v
+```
+`-s PATH:SECONDS` gives each source's duration. Output in `out/`: `kinetic_edit.json` (master), `.edl`, `.fcpxml`, `_markers .csv`.
+Options: `--bpm/--offset` (override detection), `--seed` (different random cut), `--max-seconds`, `--size 3840x2160`, `-f json edl`.
+
+## What it generates
+
+| Feature | How |
+|---|---|
+| Cut-to-beat | steady grid fitted to onset envelope (BPM + phase), cut every N beats per preset |
+| Stutters | 2â€“8 frame repeats of the same source frames at cut heads |
+| Speed ramps | keyframed speed curve with easing (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `expo`), motion-blur flag |
+| Transitions | 1â€“2 frame flash / invert, glow, shake, zoom punch (weighted, per preset) |
+| Cinematic | LUT name, contrast/saturation, 2.39 letterbox, film grain |
+| SFX | markers: `impact` on downbeats, `riser` before each phrase, `glitch` on stutters, `whoosh` on ramps, `hit` |
+
+## Styles and variations
+
+**Golden-ratio rhythm** (`"rhythm": "golden"`, on by default in kinetic/festival/hybrid and their derived styles): the edit is built in phrases of Fibonacci beat counts (`phrase_beats`, default 8/13/8/5/13). Each phrase opens with a short burst of 1-3 frame cuts, each with a colour move (`burst_fx`: invert, hue, scurve, bw, flash) and then lands on one sustained clip. The burst takes a golden-ratio share of the phrase (0.382 / 0.236 / 0.146). Letterboxing is off by default; set `"letterbox": 2.39` in a preset to enable it.
+
+`python kinetic_cli.py styles` lists them: `kinetic`, `cinematic`, `hybrid`, `festival`, plus JSON files in `presets/` (`strobe`, `glitch`, `slowburn`, `drop_build`). Drop your own `presets/mystyle.json` (`{"base": "festival", ...}`) and it appears automatically.
+
+Variety: every 4 bars (`phrase_bars`) a new random *energy* level (`energy` list) scales stutters/bursts/ramps/transitions, and the same transition is never used twice in a row. Make several versions at once:
+```
+python kinetic_cli.py build song.wav -s clip.mp4:60 -p strobe,glitch,slowburn -n 6 -o out
+```
+writes `out\v1_strobe`, `out\v2_glitch`, ... each with a different seed. Or run `python kinetic_menu.py` for a prompt-driven menu.
+
+Presets: `kinetic`, `cinematic`, `hybrid`, `festival` (modelled on a reference edit: 145 BPM, 4:5 vertical, long holds broken by bursts of 1â€“3 frame cuts, strobes, crushed blacks; use `--size 720x900`). Custom: a JSON file `{"base":"kinetic","stutter_prob":0.1,"letterbox":2.39}`, passed to `-p my.json` (see `PRESETS` in `kinetic_timeline.py` for all keys).
+
+## Import / apply
+
+- **DaVinci Resolve**: copy `resolve_adapter.py` + `kinetic_*.py` to the Scripts folder, set `KINETIC_JSON` and run via Workspace â€º Scripts (or `python resolve_adapter.py out/kinetic_edit.json` externally). It imports the FCPXML (cuts + eased ramps), adds SFX/FX markers, punch zoom, optical-flow retime, letterbox crop and LUT (if the preset `lut` is a real file path). Grain/flash/invert/shake have no Resolve scripting API â†’ follow the green markers.
+- **Premiere Pro**: simplest: File â€º Import `kinetic_edit.edl` (cuts, constant speed, locators). Or run `premiere_kinetic.jsx` (File â€º Scripts) to build the sequence from the JSON; ramps are averaged to constant speed.
+- **After Effects**: run `ae_kinetic_overlay.jsx` â†’ comp with grade, flash, invert, glow, shake, punch, grain and letterbox layers timed to the edit; place over your export.
+- SFX: markers mark time + type; drop your own impact/riser/glitch files at the markers.
+
+## Power features
+
+- **Footage**: `-s` takes a file, `PATH:SECONDS`, a folder of clips, or `a.mp4;b.mp4`. Shots don't repeat.
+- **Palettes & effects in Resolve**: each style has colour palettes; palette + invert/bw/flash/hue/s-curve are baked into `.cube` LUTs (`out/.../luts`) and applied per clip.
+- **Drum-pattern bursts** (`drum`: break/trap/four/dnb/stutter/roll/random), **crash zooms** (`crash_prob`; no whip pans - add those by hand). Every style gets the Paddy-style sound design (set `"sound": "off"` in a preset to disable).
+- **SFX / overlays**: `--sfx-dir` (files/folders named impact, riser, glitch, whoosh...) and `--overlay-dir` (grain, leaks) are placed as layered tracks.
+- **Lock & re-roll**: `--keep-seed N --lock 0,2,5` (or `all`) keeps those phrases while a new `--seed` re-rolls the rest. A text preview strip is printed after each build.
+- **Save a style**: hub SAVE STYLE writes `presets/<name>.json`. `python kinetic_learn.py a.mp4 b.mp4 --save mystyle --bpm 145` learns pacing from reference edits.
+- **Hub**: two-column styles, SFX/overlay folders, lock field, RE-ROLL, SAVE STYLE, QUEUE N (adds N variants to Resolve's render queue).
+- Untested in real Resolve/Premiere: keyframed FCPXML transforms and overlay/SFX import.
+
+## Status / caveats
+
+Core engine verified by the unit tests (11 passing). The Resolve/Premiere/AE scripts could not be run in the authoring environment: treat them as unverified against your app versions (Premiere's `setSpeed` is undocumented QE DOM; Resolve property names vary by version).
+
+## Roadmap
+Spoken-cue/onset-triggered cuts, OTIO export, xmeml for Premiere ramps, SFX audio placement from a sample library, UXP panel.
+
+**SFX density:** `--sfx-density` (all), `--impact-density`, `--gear-density`, `--riser-density` take a multiplier (0 = off, 0.5 = half, 1 = default, 2 = double); the hub has the same four fields.
+
+**Fast-cut amount:** `--cut-density` (hub field, default 0.75) scales how many fast cuts are made: 0.5 = about a third fewer, 1 = the style's raw default, 1.5-2 = more.
+
+
+## Extra Resolve tools
+
+Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **Kinetic - ...**: Beat Markers, Silence Remover, Social Export Pack (Instagram 1080x1350, Reel 1080x1920, 1:1, 16:9), Clip Shuffler, Media Organizer, Proxy Batch, Speed Ramp Applier (apply to marked clips / every Nth / all). Each opens a small window and never modifies your original timeline (they build a new one).
+
+
+## Mac / Linux
+
+The engine is plain Python (stdlib) and works on macOS. On the Mac: install Python 3 and ffmpeg (`brew install python ffmpeg`), copy or clone this folder, run `python3 kinetic_tools.py install` (installs the hub and tools into ~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Edit), set Resolve > Preferences > System > General > External scripting using = Local, and restart Resolve. Pick the Mac paths for song/footage/SFX folders in the hub (the Windows paths from the PC won't exist).
+
