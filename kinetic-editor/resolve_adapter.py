@@ -106,6 +106,23 @@ def _frames(mpi):
         return 0
 
 
+def report_gaps(timeline, tl):
+    """Print empty stretches on V1 so a bad import is obvious in the console."""
+    items = sorted(timeline.GetItemListInTrack("video", 1) or [], key=lambda it: it.GetStart())
+    pos, gaps = timeline.GetStartFrame(), []
+    for it in items:
+        if it.GetStart() > pos:
+            gaps.append((pos, it.GetStart()))
+        pos = max(pos, it.GetEnd())
+    end = timeline.GetStartFrame() + (tl.clips[-1].rec_in + tl.clips[-1].rec_dur if tl.clips else 0)
+    if end > pos:
+        gaps.append((pos, end))
+    base = timeline.GetStartFrame()
+    print("Timeline check: %d clips on V1, %d gap(s)%s" % (
+        len(items), len(gaps), "".join(" [%.1fs-%.1fs]" % ((a - base) / tl.fps, (b - base) / tl.fps) for a, b in gaps[:8])))
+    return gaps
+
+
 def build_from_pool(project, pool, tl, name, pool_items):
     """Build the timeline straight from media pool clips (they stay linked; speed ramps are not applied).
     Returns the timeline, or None (after removing the empty timeline) so the caller can fall back."""
@@ -125,6 +142,7 @@ def build_from_pool(project, pool, tl, name, pool_items):
             timeline.SetSetting(key, val)
         except Exception:
             pass
+    tstart = timeline.GetStartFrame()
     infos, expect = [], 0
     for c in tl.clips:
         mpi = pool_items[tl.sources[c.source].path]
@@ -139,7 +157,7 @@ def build_from_pool(project, pool, tl, name, pool_items):
             sf = max(0, min(sf, total - n))
             n = min(n, total)
         infos.append({"mediaPoolItem": mpi, "startFrame": sf, "endFrame": sf + n - 1,
-                      "trackIndex": 1, "mediaType": 1})
+                      "trackIndex": 1, "mediaType": 1, "recordFrame": tstart + c.rec_in})
     first = infos[0]
     print("Media pool build: first clip %s frames=%s fps=%s range=%s-%s" % (
         first["mediaPoolItem"].GetName(), _frames(first["mediaPoolItem"]),
@@ -153,6 +171,16 @@ def build_from_pool(project, pool, tl, name, pool_items):
     got = timeline.GetItemListInTrack("video", 1) or []
     print("Media pool build: appended %s, %d clips on V1 (wanted %d)" % (
         len(placed) if placed else placed, len(got), len(infos)))
+    # a clip Resolve refused leaves a hole: retry those one by one at their exact spot
+    have = {it.GetStart() for it in got}
+    for i in infos:
+        if i["recordFrame"] not in have:
+            try:
+                pool.AppendToTimeline([i])
+            except Exception:
+                pass
+    got = timeline.GetItemListInTrack("video", 1) or []
+    report_gaps(timeline, tl)
     if not got:
         try:
             pool.DeleteTimelines([timeline])
@@ -347,6 +375,10 @@ def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_it
         raise RuntimeError("Timeline import failed (tried FCPXML full/lite and EDL): %s" % xml_path)
     project.SetCurrentTimeline(timeline)
     start = timeline.GetStartFrame()
+    try:
+        report_gaps(timeline, tl)
+    except Exception as e:
+        print("Timeline check failed:", e)
     for t in range(1, (timeline.GetTrackCount("audio") or 0) + 1):  # footage's own audio stays silent
         try:
             timeline.SetTrackEnable("audio", t, False)
