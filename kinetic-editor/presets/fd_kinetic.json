@@ -1,0 +1,22 @@
+{
+  "base": "festival",
+  "name": "fd_kinetic",
+  "rhythm": "golden",
+  "burst_len": [
+    1,
+    2
+  ],
+  "max_burst_frames": 8,
+  "min_hold": 22,
+  "phrase_beats": [
+    3,
+    4,
+    5,
+    6
+  ],
+  "burst_shares": [
+    0.072,
+    0.102,
+    0.133
+  ]
+}
