@@ -339,12 +339,31 @@ def place_effects(project, pool, timeline, tl, effects, start):
     return placed
 
 
+def current_timeline(project=None):
+    """Open timeline, trying several routes (the proxy object may be falsy even when valid)."""
+    project = project or get_resolve().GetProjectManager().GetCurrentProject()
+    tl = project.GetCurrentTimeline()
+    if tl is not None and getattr(tl, "GetName", None):
+        try:
+            tl.GetName()
+            return tl
+        except Exception:
+            pass
+    count = project.GetTimelineCount() or 0
+    print("GetCurrentTimeline returned nothing; project has %d timeline(s)" % count)
+    if count:
+        tl = project.GetTimelineByIndex(count)
+        if tl is not None:
+            project.SetCurrentTimeline(tl)
+            return tl
+    return None
+
+
 def markers_only(json_path):
     """Add the planned SFX / effect markers to the open timeline; nothing else is touched."""
     tl = Timeline.load(json_path)
-    project = get_resolve().GetProjectManager().GetCurrentProject()
-    timeline = project.GetCurrentTimeline()
-    if not timeline:
+    timeline = current_timeline()
+    if timeline is None:
         raise RuntimeError("Open a timeline first")
     n = sum(1 for m in tl.markers
             if put_marker(timeline, m.frame, MARKER_COLORS.get(m.name, "Blue"), "SFX " + m.name,

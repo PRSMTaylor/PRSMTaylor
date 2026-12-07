@@ -164,8 +164,8 @@ def browse(kind, title):
 def build_and_import(cfg, style, keep_seed=None, lock="", dry=False, markers=False):
     if markers:  # match the open timeline's frame rate and, with no song, its length
         cfg = dict(cfg)
-        tlcur = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()  # noqa: F821
-        if not tlcur:
+        tlcur = resolve_adapter.current_timeline(resolve.GetProjectManager().GetCurrentProject())  # noqa: F821
+        if tlcur is None:
             raise ValueError("Open a timeline first")
         fps = float(tlcur.GetSetting("timelineFrameRate") or cfg["fps"])
         cfg["fps"] = str(fps)
