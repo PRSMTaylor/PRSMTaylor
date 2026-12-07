@@ -161,7 +161,17 @@ def browse(kind, title):
         return ""
 
 
-def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
+def build_and_import(cfg, style, keep_seed=None, lock="", dry=False, markers=False):
+    if markers:  # match the open timeline's frame rate and, with no song, its length
+        cfg = dict(cfg)
+        tlcur = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()  # noqa: F821
+        if not tlcur:
+            raise ValueError("Open a timeline first")
+        fps = float(tlcur.GetSetting("timelineFrameRate") or cfg["fps"])
+        cfg["fps"] = str(fps)
+        cfg["length"] = str(round((tlcur.GetEndFrame() - tlcur.GetStartFrame()) / fps, 2))
+        if not cfg["footage"] or cfg["footage"].lower() == "resolve:selected":
+            cfg["footage"] = "resolve:timeline"
     seed = random.randrange(1, 99999)
     out = os.path.join(REPO, "out", "resolve_%s_%d" % (style, seed))
     footage = cfg["footage"]
@@ -193,6 +203,8 @@ def build_and_import(cfg, style, keep_seed=None, lock="", dry=False):
     kinetic_cli.main(args)
     if dry:
         return seed, "preview only"
+    if markers:
+        return seed, resolve_adapter.markers_only(out + "/kinetic_edit.json")
     base = os.path.join(out, "kinetic_edit")
     effects = None
     keep_audio = None
@@ -233,6 +245,7 @@ def main():
                     ui.Tree({"ID": "styles", "HeaderHidden": True, "MinimumSize": [200, 200], "Weight": 1,
                              "SelectionMode": "SingleSelection", "AlternatingRowColors": False}),
                     ui.Button({"ID": "apply", "Text": "APPLY SELECTED STYLE", "MinimumSize": [200, 44]}),
+                    ui.Button({"ID": "markers", "Text": "JUST SET MARKERS (current timeline)", "MinimumSize": [200, 34]}),
                     ui.HGroup({"Weight": 0}, [ui.Button({"ID": "reroll", "Text": "RE-ROLL (keep locks)"}),
                                ui.Button({"ID": "fav", "Text": "FAVOURITE (last built)"})]),
                 ]),
@@ -318,6 +331,12 @@ def main():
             state["pick"] = shown_styles[idx]
             items["status"].Text = "Selected: %s - press APPLY" % shown_styles[idx]
 
+    def on_markers(ev):
+        if state.get("pick") in styles:
+            run(state["pick"], markers=True)
+        else:
+            items["status"].Text = "Pick a style from the list first"
+
     def on_apply(ev):
         if state.get("pick") in styles:
             run(state["pick"])
@@ -340,7 +359,7 @@ def main():
             return False
         return True
 
-    def run(style, reroll=False, queue=0):
+    def run(style, reroll=False, queue=0, markers=False):
         try:
             if not read_cfg():
                 return
@@ -353,7 +372,7 @@ def main():
                 keep = state.get("seed") if reroll else None
                 print("Kinetic: building", style)
                 items["status"].Text = "Building %s%s..." % (style, " %d/%d" % (i + 1, n) if queue else "")
-                seed, note = build_and_import(cfg, style, keep_seed=keep, lock=items["lock"].Text.strip(), dry=dry)
+                seed, note = build_and_import(cfg, style, keep_seed=keep, lock=items["lock"].Text.strip(), dry=dry, markers=markers)
                 state["seed"] = seed
                 if queue and not dry:
                     resolve_adapter.queue_render("Kinetic_%s_%d" % (style, seed),
@@ -411,6 +430,7 @@ def main():
     win.On.styles.ItemClicked = on_style_click
     win.On.styles.ItemDoubleClicked = lambda ev: (on_style_click(ev), on_apply(ev))
     win.On.apply.Clicked = on_apply
+    win.On.markers.Clicked = on_markers
     win.On.source.CurrentIndexChanged = on_source
     win.On.t_all.Clicked = lambda ev: set_tab("all")
     win.On.t_fav.Clicked = lambda ev: set_tab("fav")

@@ -339,6 +339,24 @@ def place_effects(project, pool, timeline, tl, effects, start):
     return placed
 
 
+def markers_only(json_path):
+    """Add the planned SFX / effect markers to the open timeline; nothing else is touched."""
+    tl = Timeline.load(json_path)
+    project = get_resolve().GetProjectManager().GetCurrentProject()
+    timeline = project.GetCurrentTimeline()
+    if not timeline:
+        raise RuntimeError("Open a timeline first")
+    n = sum(1 for m in tl.markers
+            if put_marker(timeline, m.frame, MARKER_COLORS.get(m.name, "Blue"), "SFX " + m.name,
+                          "placed by kinetic-editor", m.dur))
+    for c in tl.clips:
+        for e in c.effects:
+            if put_marker(timeline, c.rec_in + e.offset, "Green", "FX " + e.kind, str(e.params), e.dur):
+                n += 1
+    print("Markers only: placed %d on '%s'" % (n, timeline.GetName()))
+    return "%d markers added to the current timeline" % n
+
+
 def apply(json_path, xml_path=None, name=None, audio=None, sfx_dir=None, pool_items=None, effects=None, keep_audio=None):
     tl = Timeline.load(json_path)
     xml_path = xml_path or os.path.splitext(json_path)[0] + ".fcpxml"
