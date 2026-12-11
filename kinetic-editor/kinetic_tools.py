@@ -258,34 +258,62 @@ def tool_social(v):
     return "Queued %d render jobs (%s) -> %s" % (len(done), ", ".join(SOCIAL[k][0] for k in wanted), outdir)
 
 
+def _frames_of(c):
+    try:
+        return int(float(c.GetClipProperty("Frames") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def tool_shuffle(v):
     project, tl = _need_tl()
     pool = project.GetMediaPool()
     rng = random.Random(int(v["seed"]) if v.get("seed") else None)
-    pool_clips = [c for c in (pool.GetCurrentFolder().GetClipList() or [])
-                  if "Video" in (c.GetClipProperty("Type") or "") and "Timeline" not in (c.GetClipProperty("Type") or "")]
+    sel = pool.GetSelectedClips() if callable(getattr(pool, "GetSelectedClips", None)) else None
+    cands = sel or _pool_clips(pool.GetCurrentFolder(), [])  # selected clips, else this bin and its sub-bins
+    pool_clips = [c for c in cands
+                  if "Video" in (c.GetClipProperty("Type") or "") and "Timeline" not in (c.GetClipProperty("Type") or "")
+                  and _frames_of(c) > 1]
     if not pool_clips:
-        raise RuntimeError("No video clips in the current media-pool folder")
+        raise RuntimeError("No video clips: select clips in the Media Pool (or open a bin that has some)")
     items = _video_items(tl)
     if not items:
         raise RuntimeError("Nothing on video track 1")
-    new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " shuffle"))
-    project.SetCurrentTimeline(new)
-    shift = new.GetStartFrame() - tl.GetStartFrame()
-    fps = _fps(tl)
     segs = []
     for it in items:
-        dur = it.GetDuration()
-        ok = [c for c in pool_clips if int(c.GetClipProperty("Frames") or 0) > dur + 1]
-        if not ok:
-            continue
+        dur = max(1, int(it.GetDuration()))
+        ok = [c for c in pool_clips if _frames_of(c) > dur + 1] or pool_clips
         c = rng.choice(ok)
-        a = rng.randrange(0, int(c.GetClipProperty("Frames")) - dur)
-        segs.append({"mediaPoolItem": c, "startFrame": a, "endFrame": a + dur - 1, "mediaType": 1,
-                     "trackIndex": 1, "recordFrame": it.GetStart() + shift})
-    if not pool.AppendToTimeline(segs):
-        raise RuntimeError("Could not build the shuffled timeline")
-    return "Built '%s': same %d cut lengths, new footage" % (new.GetName(), len(segs))
+        total = _frames_of(c)
+        d = min(dur, total)
+        a = rng.randrange(0, max(1, total - d))
+        segs.append({"mediaPoolItem": c, "startFrame": a, "endFrame": a + d - 1, "mediaType": 1,
+                     "trackIndex": 1, "recordFrame": it.GetStart()})
+    new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " shuffle"))
+    if not new:
+        raise RuntimeError("Could not create the new timeline")
+    project.SetCurrentTimeline(new)
+    shift = new.GetStartFrame() - tl.GetStartFrame()
+    for sg in segs:
+        sg["recordFrame"] += shift
+    placed = pool.AppendToTimeline(segs)
+    got = new.GetItemListInTrack("video", 1) or []
+    if len(got) < len(segs):  # retry the clips Resolve skipped, one by one
+        have = {g.GetStart() for g in got}
+        for sg in segs:
+            if sg["recordFrame"] not in have:
+                try:
+                    pool.AppendToTimeline([sg])
+                except Exception:
+                    pass
+        got = new.GetItemListInTrack("video", 1) or []
+    if not got:
+        try:
+            pool.DeleteTimelines([new])
+        except Exception:
+            pass
+        raise RuntimeError("Resolve refused every clip (append returned %r)" % (placed,))
+    return "Built '%s': %d of %d cuts, same lengths, new footage" % (new.GetName(), len(got), len(segs))
 
 
 def tool_organize(v):
