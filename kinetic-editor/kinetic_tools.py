@@ -163,8 +163,13 @@ def _need_tl():
 
 
 def _ffmpeg_text(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN,
-                       universal_newlines=True, errors="replace")
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])  # Resolve's PATH is minimal
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN,
+                           universal_newlines=True, errors="replace", env=env)
+    except FileNotFoundError:
+        return 127, "ffmpeg not found - install it (brew install ffmpeg)"
     return p.returncode, p.stdout
 
 
@@ -313,6 +318,13 @@ def tool_organize(v):
     return "Sorted %d clips into %d bins" % (moved, len(folders))
 
 
+def _pool_clips(folder, out):
+    out += folder.GetClipList() or []
+    for sub in folder.GetSubFolderList() or []:
+        _pool_clips(sub, out)
+    return out
+
+
 def tool_proxy(v):
     project = _project()
     if not project:
@@ -322,8 +334,11 @@ def tool_proxy(v):
     os.makedirs(outdir, exist_ok=True)
     width = int(v.get("width") or 960)
     h264 = (v.get("codec") or "prores") == "h264"
+    clips = pool.GetSelectedClips() if callable(getattr(pool, "GetSelectedClips", None)) else None
+    clips = clips or _pool_clips(pool.GetCurrentFolder(), [])  # selected clips, else this bin and its sub-bins
     made = linked = skipped = 0
-    for c in pool.GetCurrentFolder().GetClipList() or []:
+    first_err = ""
+    for c in clips:
         props = c.GetClipProperty() or {}
         src = props.get("File Path") or ""
         if "Video" not in (props.get("Type") or "") or not os.path.isfile(src):
@@ -332,15 +347,22 @@ def tool_proxy(v):
         if not os.path.isfile(dst):
             codec = (["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
                      if h264 else ["-c:v", "prores_ks", "-profile:v", "0", "-c:a", "pcm_s16le"])
-            rc, _ = _ffmpeg_text(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", "scale=%d:-2" % width, "-map", "0:v:0",
-                                  "-map", "0:a?"] + codec + [dst])
+            rc, log = _ffmpeg_text(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", "scale=%d:-2" % width,
+                                    "-map", "0:v:0", "-map", "0:a?"] + codec + [dst])
             if rc != 0:
                 skipped += 1
+                first_err = first_err or log.strip()[-200:]
+                print("Proxy failed for %s: %s" % (src, log.strip()[-300:]))
+                if os.path.isfile(dst):
+                    os.remove(dst)
                 continue
             made += 1
         if c.LinkProxyMedia(dst):
             linked += 1
-    return "Proxies made: %d, linked: %d, failed: %d  (switch Playback > Proxy Mode to use them)" % (made, linked, skipped)
+        else:
+            print("LinkProxyMedia refused %s (needs the same frame rate and aspect ratio as the original)" % dst)
+    msg = "Proxies made: %d, linked: %d, failed: %d  (switch Playback > Proxy Mode to use them)" % (made, linked, skipped)
+    return msg + (" | " + first_err if first_err else "")
 
 
 def tool_ramp(v):
