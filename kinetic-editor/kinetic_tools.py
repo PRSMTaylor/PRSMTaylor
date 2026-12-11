@@ -316,6 +316,77 @@ def tool_shuffle(v):
     return "Built '%s': %d of %d cuts, same lengths, new footage" % (new.GetName(), len(got), len(segs))
 
 
+def tool_fillgaps(v):
+    """Close gaps on video track 1 by stretching neighbouring clips into them (uses their spare source
+    footage, so nothing is slowed down). Builds a new timeline; the original is untouched."""
+    project, tl = _need_tl()
+    pool = project.GetMediaPool()
+    mode = (v.get("mode") or "previous").lower()
+    maxgap = int(float(v.get("max") or 0)) or 10 ** 9
+    items = _video_items(tl)
+    if not items:
+        raise RuntimeError("Nothing on video track 1")
+    plan = []
+    for it in items:
+        mpi = it.GetMediaPoolItem() if callable(getattr(it, "GetMediaPoolItem", None)) else None
+        total = _frames_of(mpi) if mpi else 0
+        a = _src_start(it)
+        dur = int(it.GetDuration())
+        plan.append({"mpi": mpi, "a": a, "b": a + dur - 1, "total": total, "rec": it.GetStart(), "dur": dur})
+    filled = skipped = 0
+    for i in range(len(plan) - 1):
+        cur, nxt = plan[i], plan[i + 1]
+        gap = nxt["rec"] - (cur["rec"] + cur["dur"])
+        if gap <= 0 or gap > maxgap:
+            continue
+        # frames each side can grow: after-handle of the earlier clip, before-handle of the later one
+        fwd = max(0, cur["total"] - 1 - cur["b"]) if cur["mpi"] else 0
+        back = max(0, nxt["a"]) if nxt["mpi"] else 0
+        if mode == "next":
+            want_fwd = 0
+        elif mode == "split":
+            want_fwd = gap // 2
+        else:
+            want_fwd = gap
+        use_fwd = min(want_fwd, fwd)
+        use_back = min(gap - use_fwd, back)
+        if use_fwd < gap - use_back:  # still short: let the earlier clip take what it can
+            use_fwd = min(gap - use_back, fwd)
+        if use_fwd + use_back < gap:
+            skipped += 1
+            continue
+        cur["b"] += use_fwd
+        cur["dur"] += use_fwd
+        nxt["a"] -= use_back
+        nxt["rec"] -= use_back
+        nxt["dur"] += use_back
+        filled += 1
+    segs = [{"mediaPoolItem": c["mpi"], "startFrame": c["a"], "endFrame": c["b"], "mediaType": 1, "trackIndex": 1,
+             "recordFrame": c["rec"]} for c in plan if c["mpi"]]
+    new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " filled"))
+    if not new:
+        raise RuntimeError("Could not create the new timeline")
+    project.SetCurrentTimeline(new)
+    shift = new.GetStartFrame() - tl.GetStartFrame()
+    for sg in segs:
+        sg["recordFrame"] += shift
+    pool.AppendToTimeline(segs)
+    got = new.GetItemListInTrack("video", 1) or []
+    if len(got) < len(segs):
+        have = {g.GetStart() for g in got}
+        for sg in segs:
+            if sg["recordFrame"] not in have:
+                try:
+                    pool.AppendToTimeline([sg])
+                except Exception:
+                    pass
+        got = new.GetItemListInTrack("video", 1) or []
+    if not got:
+        raise RuntimeError("Resolve placed no clips in the new timeline")
+    return "Filled %d gap(s), %d too big for the spare footage, %d of %d clips placed in '%s'" % (
+        filled, skipped, len(got), len(segs), new.GetName())
+
+
 def tool_organize(v):
     project = _project()
     if not project:
@@ -464,6 +535,8 @@ TOOLS = {
                                       ("wide", "YouTube 1920x1080 (yes/no)", "yes"), ("start", "Start rendering now (yes/no)", "no")],
                tool_social),
     "shuffle": ("Clip Shuffler", [("seed", "Seed (blank = random)", "")], tool_shuffle),
+    "fillgaps": ("Gap Filler", [("mode", "Extend: previous / next / split", "previous"),
+                                ("max", "Biggest gap to fill, frames (blank = any)", "")], tool_fillgaps),
     "organize": ("Media Organizer", [("mode", "Sort: type+orientation / type+length / type+date", "type+orientation"),
                                      ("rename", "Rename video clips with prefix (blank = no)", "")], tool_organize),
     "proxy": ("Proxy Batch", [("out", "Proxy folder", ""), ("width", "Proxy width", "960"),

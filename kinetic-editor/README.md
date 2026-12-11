@@ -72,7 +72,7 @@ Spoken-cue/onset-triggered cuts, OTIO export, xmeml for Premiere ramps, SFX audi
 
 ## Extra Resolve tools
 
-Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **Kinetic - ...**: Beat Markers, Silence Remover, Social Export Pack (Instagram 1080x1350, Reel 1080x1920, 1:1, 16:9), Clip Shuffler, Media Organizer, Proxy Batch, Speed Ramp Applier (apply to marked clips / every Nth / all). Each opens a small window and never modifies your original timeline (they build a new one).
+Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **Kinetic - ...**: Beat Markers, Silence Remover, Social Export Pack (Instagram 1080x1350, Reel 1080x1920, 1:1, 16:9), Clip Shuffler, Media Organizer, Proxy Batch, Gap Filler (extend clips into gaps), Speed Ramp Applier (apply to marked clips / every Nth / all). Each opens a small window and never modifies your original timeline (they build a new one).
 
 
 ## Mac / Linux
