@@ -486,6 +486,8 @@ def _build(beats, sources, preset, fps, seed, width, height, bpm, max_duration, 
         if f <= 0 and cuts:
             continue
         cuts.append((f, i))
+    if cuts and 0 < cuts[0][0] < p["min_cut_frames"]:
+        cuts[0] = (0, cuts[0][1])  # first beat just after 0 would leave a sliver clip
     if not cuts or cuts[0][0] != 0:
         cuts.insert(0, (0, -1))
     end = int(round(max_duration * fps)) if max_duration else beat_frames[-1]
