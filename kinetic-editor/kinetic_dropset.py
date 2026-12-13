@@ -9,7 +9,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_DIR = os.path.join(HERE, "templates", "dj_drop")
-SLOTS = ("song", "apartment", "stage", "lyrics")
+SLOTS = ("song", "apartment", "stage", "lyrics", "examples")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mxf")
 AUDIO_EXT = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".aif", ".aiff")
 
@@ -212,3 +212,60 @@ def pick_synced(aligned, kind, t_start, t_end, rng, min_score=0.35):
     ok = [a for a in aligned if a["kind"] == kind and a["score"] >= min_score
           and t_start - a["offset"] >= 0 and t_end - a["offset"] <= a["secs"]]
     return rng.choice(ok) if ok else None
+
+
+# ---------------------------------------------------------------- learn pacing from your example edits
+
+STYLE_FILE = os.path.join(TEMPLATE_DIR, "style.json")
+
+
+def learn_examples(folder=None, out=STYLE_FILE):
+    """Measure your finished example edits: shot length before vs after the drop (in beats), how long
+    the build-up lasts. Saves templates/dj_drop/style.json, used as the defaults by the tool."""
+    import json
+    import statistics as st
+    import kinetic_audio
+    import kinetic_learn
+    vids = files_in(folder or os.path.join(TEMPLATE_DIR, "examples"), VIDEO_EXT)
+    pre_b, post_b, leads, used = [], [], [], []
+    for p in vids:
+        t, dur, fps = kinetic_learn.cuts(p)
+        levels, win = loudness(p)
+        drop = find_drop(levels, win)
+        if drop is None or len(t) < 6:
+            continue
+        a = kinetic_audio.analyze(p)
+        beat = 60.0 / a["bpm"]
+        edges = [0.0] + t + [dur]
+        pre = [b - x for x, b in zip(edges, edges[1:]) if b <= drop + 0.05]
+        post = [b - x for x, b in zip(edges, edges[1:]) if x >= drop - 0.05]
+        if not pre or not post:
+            continue
+        pre_b.append(max(1, round(st.median(pre) / beat)))
+        post_b.append(max(1, round(st.median(post) / beat)))
+        leads.append(drop)
+        used.append(os.path.basename(p))
+    if not used:
+        return None
+    style = {"pre": int(st.median(pre_b)), "post": int(st.median(post_b)),
+             "lead": round(min(30.0, max(4.0, st.median(leads))), 1), "examples": used}
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(style, f, indent=1)
+    return style
+
+
+def load_style(auto_learn=True):
+    import json
+    ex = files_in(os.path.join(TEMPLATE_DIR, "examples"), VIDEO_EXT)
+    stale = ex and (not os.path.isfile(STYLE_FILE) or
+                    max(os.path.getmtime(x) for x in ex) > os.path.getmtime(STYLE_FILE))
+    if stale and auto_learn:
+        try:
+            return learn_examples()
+        except Exception:
+            pass
+    try:
+        with open(STYLE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None

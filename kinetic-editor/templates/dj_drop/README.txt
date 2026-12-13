@@ -12,3 +12,12 @@ lyrics/timeline_lyrics.srt (File > Import > Subtitle for exactly-timed text).
 SYNC: your recorded clips keep their live audio of the song. The tool matches that audio to your clean
 WAV in song/, finds where each clip sits in the song, and cuts so picture and the studio audio line up
 (the WAV is the only audio on the timeline). Clips that can't be matched fall back to random placement.
+
+EXAMPLES: put your finished edits in examples/. The tool measures them (shot length before vs after the
+drop, build-up length) and uses that as the pacing when the Beats/Lead fields are blank. It re-learns
+automatically when you add examples. Type values in the fields to override.
+
+CLIPS YOU ADDED IN DAVINCI: make media pool bins named "Apartment" and "Stage" (or select clips and type
+"selected" in the field, or "bin:MyBin"). No file copying needed.
+
+TWO SONGS: every WAV in song/ gets its own timeline ("DJ Drop - songname"). Type part of a name to build just one.

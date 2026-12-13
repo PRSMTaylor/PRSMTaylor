@@ -402,7 +402,56 @@ def _clip_pool(pool, paths):
     return [c for c in items if _frames_of(c) > 1]
 
 
+def _find_bin(folder, name):
+    for sub in folder.GetSubFolderList() or []:
+        if (sub.GetName() or "").lower() == name.lower():
+            return sub
+        hit = _find_bin(sub, name)
+        if hit:
+            return hit
+    return None
+
+
+def _dj_clips(pool, project, spec, slot, folder_default):
+    """Clips from: 'selected' / 'bin:Name' (clips you already added in Resolve), file/folder paths, or
+    (blank) the template folder, else a media pool bin named like the slot."""
+    import kinetic_dropset as ds
+    spec = (spec or "").strip()
+    low = spec.lower()
+    if low in ("selected", "resolve:selected"):
+        return [c for c in (pool.GetSelectedClips() or []) if _frames_of(c) > 1]
+    if low.startswith("bin:") or low.startswith("resolve:bin:"):
+        b = _find_bin(pool.GetRootFolder(), spec.split("bin:", 1)[1].strip())
+        if not b:
+            raise RuntimeError("No media pool bin called '%s'" % spec.split("bin:", 1)[1])
+        return [c for c in _pool_clips(b, []) if _frames_of(c) > 1]
+    paths = ds.files_in(spec or folder_default, ds.VIDEO_EXT)
+    if paths:
+        return _clip_pool(pool, paths)
+    b = _find_bin(pool.GetRootFolder(), slot)
+    return [c for c in _pool_clips(b, []) if _frames_of(c) > 1] if b else []
+
+
 def tool_dropset(v):
+    """One timeline per song (all songs in templates/dj_drop/song, or the one you name)."""
+    import kinetic_dropset as ds
+    ds.ensure_template_dirs()
+    spec = (v.get("song") or "").strip()
+    songs = ds.files_in(os.path.join(ds.TEMPLATE_DIR, "song"), ds.AUDIO_EXT)
+    if spec and spec.lower() != "all":
+        direct = ds.files_in(spec, ds.AUDIO_EXT)
+        songs = direct or [x for x in songs if spec.lower() in os.path.basename(x).lower()]
+    if not songs:
+        raise RuntimeError("No song found: put WAVs in %s" % os.path.join(ds.TEMPLATE_DIR, "song"))
+    out = []
+    for sg in songs:
+        w = dict(v)
+        w["_song"] = sg
+        out.append("[%s] %s" % (os.path.basename(sg), _dropset_one(w)))
+    return "\n".join(out)
+
+
+def _dropset_one(v):
     """DJ drop template: apartment clips until the drop, stage clips after, lyrics as markers/titles + SRT."""
     import kinetic_audio
     import kinetic_dropset as ds
@@ -410,13 +459,10 @@ def tool_dropset(v):
     project, _tl = _need_tl()
     pool = project.GetMediaPool()
     tdir = lambda slot: os.path.join(ds.TEMPLATE_DIR, slot)
-    song = (ds.files_in(v.get("song") or tdir("song"), ds.AUDIO_EXT) or [None])[0]
-    apt = ds.files_in(v.get("apartment") or tdir("apartment"), ds.VIDEO_EXT)
-    stage = ds.files_in(v.get("stage") or tdir("stage"), ds.VIDEO_EXT)
-    if not song:
-        raise RuntimeError("No song: put one in %s or pick a file" % tdir("song"))
-    if not apt or not stage:
-        raise RuntimeError("Need videos in both apartment (%d found) and stage (%d found)" % (len(apt), len(stage)))
+    song = v["_song"]
+    style = ds.load_style() or {}
+    if style:
+        print("Using pacing learned from your examples:", style)
     a = kinetic_audio.analyze(song, bpm=float(v["bpm"]) if v.get("bpm") else None)
     beats = a["beats"]
     drop = _mmss(v.get("drop"))
@@ -427,19 +473,21 @@ def tool_dropset(v):
         how = "auto-detected"
         if drop is None:
             raise RuntimeError("Could not find a drop - type its time (e.g. 1:05) in the Drop field")
-    pre, post = int(float(v.get("pre") or 4)), int(float(v.get("post") or 2))
-    lead, tail = float(v.get("lead") or 12), float(v.get("after") or 30)
+    pre, post = int(float(v.get("pre") or style.get("pre", 4))), int(float(v.get("post") or style.get("post", 2)))
+    lead, tail = float(v.get("lead") or style.get("lead", 12)), float(v.get("after") or 30)
     # build in a fresh timeline so nothing of yours is touched
-    new = pool.CreateEmptyTimeline(_unique(project, "DJ Drop"))
+    new = pool.CreateEmptyTimeline(_unique(project, "DJ Drop - " + os.path.splitext(os.path.basename(song))[0]))
     if not new:
         raise RuntimeError("Could not create the new timeline")
     project.SetCurrentTimeline(new)
     fps = _fps(new)
     t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail)
-    vids = {"apartment": _clip_pool(pool, apt), "stage": _clip_pool(pool, stage)}
+    vids = {"apartment": _dj_clips(pool, project, v.get("apartment"), "Apartment", tdir("apartment")),
+            "stage": _dj_clips(pool, project, v.get("stage"), "Stage", tdir("stage"))}
     for k, lst in vids.items():
         if not lst:
-            raise RuntimeError("Resolve could not import the %s clips" % k)
+            raise RuntimeError("No %s clips: add them to templates/dj_drop/%s, a media pool bin named '%s', "
+                               "or type selected / bin:Name" % (k, k, k.title()))
     rng = random.Random(int(v["seed"]) if v.get("seed") else None)
     deck = {"apartment": [], "stage": []}
     base = new.GetStartFrame()
@@ -685,14 +733,14 @@ TOOLS = {
     "shuffle": ("Clip Shuffler", [("seed", "Seed (blank = random)", "")], tool_shuffle),
     "fillgaps": ("Gap Filler", [("mode", "Extend: previous / next / split", "previous"),
                                 ("max", "Biggest gap to fill, frames (blank = any)", "")], tool_fillgaps),
-    "dropset": ("DJ Drop Template", [("song", "Song file (blank = templates/dj_drop/song)", ""),
-                                     ("apartment", "Apartment DJ clips: file/folder (blank = templates/dj_drop/apartment)", ""),
-                                     ("stage", "Stage / festival clips (blank = templates/dj_drop/stage)", ""),
+    "dropset": ("DJ Drop Template", [("song", "Song: file, name part, or blank/all = every song in templates/dj_drop/song", ""),
+                                     ("apartment", "Apartment clips: blank = folder or bin 'Apartment'; or selected / bin:Name / path", ""),
+                                     ("stage", "Stage clips: blank = folder or bin 'Stage'; or selected / bin:Name / path", ""),
                                      ("lyrics", "Lyrics .lrc/.srt/.txt (blank = templates/dj_drop/lyrics)", ""),
                                      ("drop", "Drop time, e.g. 1:05 (blank = auto-detect)", ""),
-                                     ("lead", "Seconds of apartment before the drop", "12"),
+                                     ("lead", "Seconds of apartment before the drop (blank = learned)", ""),
                                      ("after", "Seconds after the drop", "30"),
-                                     ("pre", "Beats per cut before drop", "4"), ("post", "Beats per cut after drop", "2"),
+                                     ("pre", "Beats per cut before drop (blank = learned)", ""), ("post", "Beats per cut after drop (blank = learned)", ""),
                                      ("perline", "Plain .txt lyrics: beats per line", "4"),
                                      ("sync", "Match each clip's recorded audio to the song (yes/no)", "yes"),
                                      ("titles", "Add Text+ titles too (yes/no)", "yes"), ("seed", "Seed (blank = random)", "")],
