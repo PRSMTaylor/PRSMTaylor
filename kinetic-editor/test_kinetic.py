@@ -228,6 +228,7 @@ class DropSetTests(unittest.TestCase):
 
     def test_golden_connected(self):
         import random
+        import kinetic_dropset as ds
         b = [i * 0.4 for i in range(400)]
         _, c, d = ds.plan_cuts(b, 40.0, 24.0, 8, 1, 16.0, 20.0, golden=True, rng=random.Random(2))
         self.assertTrue(all(x[1] + x[2] == y[1] for x, y in zip(c, c[1:])))
