@@ -462,9 +462,17 @@ def _dropset_one(v):
     pool = project.GetMediaPool()
     tdir = lambda slot: os.path.join(ds.TEMPLATE_DIR, slot)
     song = v["_song"]
+    for slot, key in (("apartment", "apartment"), ("stage", "stage")):
+        spec = (v.get(key) or "").strip().lower()
+        if not spec and not ds.files_in(os.path.join(ds.TEMPLATE_DIR, slot), ds.VIDEO_EXT) \
+                and not _find_bin(_project().GetMediaPool().GetRootFolder(), slot.title()):
+            raise RuntimeError("No %s clips: put videos in templates/dj_drop/%s or make a media pool bin named '%s'"
+                               % (slot, slot, slot.title()))
+    print("DJ Drop: song %s" % os.path.basename(song), flush=True)
     style = ds.load_style() or {}
     if style:
         print("Using pacing learned from your examples:", style)
+    print("DJ Drop: analysing song", flush=True)
     a = kinetic_audio.analyze(song, bpm=float(v["bpm"]) if v.get("bpm") else None)
     beats = a["beats"]
     drop = _mmss(v.get("drop"))
@@ -484,6 +492,7 @@ def _dropset_one(v):
     project.SetCurrentTimeline(new)
     fps = _fps(new)
     t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail)
+    print("DJ Drop: importing clips into the media pool (can take a minute)", flush=True)
     vids = {"apartment": _dj_clips(pool, project, v.get("apartment"), "Apartment", tdir("apartment")),
             "stage": _dj_clips(pool, project, v.get("stage"), "Stage", tdir("stage"))}
     for k, lst in vids.items():
@@ -496,6 +505,7 @@ def _dropset_one(v):
     segs = []
     aligned = []
     if (v.get("sync") or "yes").lower().startswith("y"):
+        print("DJ Drop: syncing %d clips to the song" % sum(len(x) for x in vids.values()), flush=True)
         senv = ds.song_envelope(song)  # find where each recording sits in the studio song
         for kind, lst in vids.items():
             for c in lst:
@@ -533,6 +543,7 @@ def _dropset_one(v):
         s_in = int(round(t0 * fps))
         pool.AppendToTimeline([{"mediaPoolItem": songs[0], "startFrame": s_in, "endFrame": s_in + end - 1,
                                 "mediaType": 2, "trackIndex": 1, "recordFrame": base}])
+    print("DJ Drop: placing %d clips" % len(segs), flush=True)
     pool.AppendToTimeline(segs)
     got = new.GetItemListInTrack("video", 1) or []
     if len(got) < len(segs):
