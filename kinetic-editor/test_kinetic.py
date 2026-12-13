@@ -192,6 +192,32 @@ class ToolsTests(unittest.TestCase):
         root = ET.fromstring(to_fcpxml(tl).split("\n", 2)[2])
         self.assertEqual(len(root.findall(".//timeMap")), 1)
 
+class DropSetTests(unittest.TestCase):
+    def test_plan_lands_on_drop_and_beats(self):
+        import kinetic_dropset as ds
+        beats = [i * 0.5 for i in range(200)]
+        t0, cuts, drop_fr = ds.plan_cuts(beats, 30.1, 24.0, 4, 2, 12.0, 20.0)
+        self.assertEqual(t0, 18.0)
+        self.assertEqual(drop_fr, 288)
+        self.assertEqual([k for k, _, _ in cuts].count("apartment"), 6)
+        for (_, a, d), (_, b, _) in zip(cuts, cuts[1:]):
+            self.assertEqual(a + d, b)
+        self.assertEqual(next(a for k, a, _ in cuts if k == "stage"), drop_fr)
+
+    def test_find_drop(self):
+        import kinetic_dropset as ds
+        lv = [0.05] * 120 + [0.5] * 80
+        self.assertAlmostEqual(ds.find_drop(lv, 0.25), 30.0, delta=0.5)
+
+    def test_lyrics(self):
+        import kinetic_dropset as ds
+        r = ds.parse_lyrics("[00:10.50] hello\n[00:14.00] world")
+        self.assertEqual(r[0], (10.5, 14.0, "hello"))
+        r = ds.parse_lyrics("1\n00:00:01,000 --> 00:00:02,500\nhi there\n")
+        self.assertEqual(r[0], (1.0, 2.5, "hi there"))
+        r = ds.parse_lyrics("a\nb", [i * 0.5 for i in range(40)], 5.0, 4)
+        self.assertEqual((r[0][0], r[1][0]), (5.0, 7.0))
+
 
 if __name__ == "__main__":
     unittest.main()

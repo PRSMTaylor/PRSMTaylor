@@ -387,6 +387,131 @@ def tool_fillgaps(v):
         filled, skipped, len(got), len(segs), new.GetName())
 
 
+def _mmss(text):
+    text = (text or "").strip()
+    if not text:
+        return None
+    if ":" in text:
+        m, sec = text.split(":", 1)
+        return int(m) * 60 + float(sec)
+    return float(text)
+
+
+def _clip_pool(pool, paths):
+    items = pool.ImportMedia(paths) or []
+    return [c for c in items if _frames_of(c) > 1]
+
+
+def tool_dropset(v):
+    """DJ drop template: apartment clips until the drop, stage clips after, lyrics as markers/titles + SRT."""
+    import kinetic_audio
+    import kinetic_dropset as ds
+    ds.ensure_template_dirs()
+    project, _tl = _need_tl()
+    pool = project.GetMediaPool()
+    tdir = lambda slot: os.path.join(ds.TEMPLATE_DIR, slot)
+    song = (ds.files_in(v.get("song") or tdir("song"), ds.AUDIO_EXT) or [None])[0]
+    apt = ds.files_in(v.get("apartment") or tdir("apartment"), ds.VIDEO_EXT)
+    stage = ds.files_in(v.get("stage") or tdir("stage"), ds.VIDEO_EXT)
+    if not song:
+        raise RuntimeError("No song: put one in %s or pick a file" % tdir("song"))
+    if not apt or not stage:
+        raise RuntimeError("Need videos in both apartment (%d found) and stage (%d found)" % (len(apt), len(stage)))
+    a = kinetic_audio.analyze(song, bpm=float(v["bpm"]) if v.get("bpm") else None)
+    beats = a["beats"]
+    drop = _mmss(v.get("drop"))
+    how = "typed"
+    if drop is None:
+        levels, win = ds.loudness(song)
+        drop = ds.find_drop(levels, win)
+        how = "auto-detected"
+        if drop is None:
+            raise RuntimeError("Could not find a drop - type its time (e.g. 1:05) in the Drop field")
+    pre, post = int(float(v.get("pre") or 4)), int(float(v.get("post") or 2))
+    lead, tail = float(v.get("lead") or 12), float(v.get("after") or 30)
+    # build in a fresh timeline so nothing of yours is touched
+    new = pool.CreateEmptyTimeline(_unique(project, "DJ Drop"))
+    if not new:
+        raise RuntimeError("Could not create the new timeline")
+    project.SetCurrentTimeline(new)
+    fps = _fps(new)
+    t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail)
+    vids = {"apartment": _clip_pool(pool, apt), "stage": _clip_pool(pool, stage)}
+    for k, lst in vids.items():
+        if not lst:
+            raise RuntimeError("Resolve could not import the %s clips" % k)
+    rng = random.Random(int(v["seed"]) if v.get("seed") else None)
+    deck = {"apartment": [], "stage": []}
+    base = new.GetStartFrame()
+    segs = []
+    for kind, rin, dur in cuts:
+        if not deck[kind]:
+            deck[kind] = vids[kind][:]
+            rng.shuffle(deck[kind])
+        c = deck[kind].pop()
+        total = _frames_of(c)
+        d = min(dur, total)
+        st = rng.randrange(0, max(1, total - d))
+        segs.append({"mediaPoolItem": c, "startFrame": st, "endFrame": st + d - 1, "mediaType": 1, "trackIndex": 1,
+                     "recordFrame": base + rin})
+    end = cuts[-1][1] + cuts[-1][2]
+    songs = pool.ImportMedia([song]) or []
+    if songs:
+        s_in = int(round(t0 * fps))
+        pool.AppendToTimeline([{"mediaPoolItem": songs[0], "startFrame": s_in, "endFrame": s_in + end - 1,
+                                "mediaType": 2, "trackIndex": 1, "recordFrame": base}])
+    pool.AppendToTimeline(segs)
+    got = new.GetItemListInTrack("video", 1) or []
+    if len(got) < len(segs):
+        have = {g.GetStart() for g in got}
+        for sg in segs:
+            if sg["recordFrame"] not in have:
+                try:
+                    pool.AppendToTimeline([sg])
+                except Exception:
+                    pass
+        got = new.GetItemListInTrack("video", 1) or []
+    if not got:
+        raise RuntimeError("Resolve placed no clips in the new timeline")
+    new.AddMarker(drop_fr, "Red", "DROP", "stage clips start here", 1, "kinetic")
+    # lyrics
+    note = ""
+    lyr = (ds.files_in(v.get("lyrics") or tdir("lyrics"), (".lrc", ".srt", ".txt")) or [None])[0]
+    if lyr:
+        with open(lyr, encoding="utf-8", errors="replace") as f:
+            lines = ds.parse_lyrics(f.read(), beats, drop, int(float(v.get("perline") or 4)))
+        out = os.path.join(os.path.dirname(lyr), "timeline_lyrics.srt")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(ds.srt(lines, t0, end / fps, fps))
+        marked = titled = 0
+        for a_, b_, text in lines:
+            fr = int(round((a_ - t0) * fps))
+            if fr < 0 or fr >= end:
+                continue
+            if new.AddMarker(fr, "Cyan", text[:60], text, max(1, int(round((b_ - a_) * fps))), "kinetic"):
+                marked += 1
+            if (v.get("titles") or "yes").lower().startswith("y"):
+                try:
+                    new.SetCurrentTimecode(new.GetStartTimecode() if fr == 0 else _tc(new, base + fr, fps))
+                    it = new.InsertFusionTitleIntoTimeline("Text+")
+                    comp = it.GetFusionCompByIndex(1) if it else None
+                    tool = comp.FindTool("Template") if comp else None
+                    if tool:
+                        tool.StyledText = text
+                        titled += 1
+                except Exception:
+                    pass
+        note = "; lyrics: %d markers, %d Text+ titles, SRT -> %s" % (marked, titled, out)
+    return "Drop %s at %.1fs (%.0f BPM). %d of %d clips placed in '%s'%s" % (
+        how, drop, a["bpm"], len(got), len(segs), new.GetName(), note)
+
+
+def _tc(tl, frame, fps):
+    n = int(round(fps))
+    f = int(frame)
+    return "%02d:%02d:%02d:%02d" % (f // (n * 3600), f // (n * 60) % 60, f // n % 60, f % n)
+
+
 def tool_organize(v):
     project = _project()
     if not project:
@@ -537,6 +662,17 @@ TOOLS = {
     "shuffle": ("Clip Shuffler", [("seed", "Seed (blank = random)", "")], tool_shuffle),
     "fillgaps": ("Gap Filler", [("mode", "Extend: previous / next / split", "previous"),
                                 ("max", "Biggest gap to fill, frames (blank = any)", "")], tool_fillgaps),
+    "dropset": ("DJ Drop Template", [("song", "Song file (blank = templates/dj_drop/song)", ""),
+                                     ("apartment", "Apartment DJ clips: file/folder (blank = templates/dj_drop/apartment)", ""),
+                                     ("stage", "Stage / festival clips (blank = templates/dj_drop/stage)", ""),
+                                     ("lyrics", "Lyrics .lrc/.srt/.txt (blank = templates/dj_drop/lyrics)", ""),
+                                     ("drop", "Drop time, e.g. 1:05 (blank = auto-detect)", ""),
+                                     ("lead", "Seconds of apartment before the drop", "12"),
+                                     ("after", "Seconds after the drop", "30"),
+                                     ("pre", "Beats per cut before drop", "4"), ("post", "Beats per cut after drop", "2"),
+                                     ("perline", "Plain .txt lyrics: beats per line", "4"),
+                                     ("titles", "Add Text+ titles too (yes/no)", "yes"), ("seed", "Seed (blank = random)", "")],
+                    tool_dropset),
     "organize": ("Media Organizer", [("mode", "Sort: type+orientation / type+length / type+date", "type+orientation"),
                                      ("rename", "Rename video clips with prefix (blank = no)", "")], tool_organize),
     "proxy": ("Proxy Batch", [("out", "Proxy folder", ""), ("width", "Proxy width", "960"),

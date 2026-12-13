@@ -79,3 +79,6 @@ Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **K
 
 The engine is plain Python (stdlib) and works on macOS. On the Mac: install Python 3 and ffmpeg (`brew install python ffmpeg`), copy or clone this folder, run `python3 kinetic_tools.py install` (installs the hub and tools into ~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Edit), set Resolve > Preferences > System > General > External scripting using = Local, and restart Resolve. Pick the Mac paths for song/footage/SFX folders in the hub (the Windows paths from the PC won't exist).
 
+## DJ Drop template
+
+Drop your song, apartment-DJ clips, stage/festival clips and lyrics into `templates/dj_drop/{song,apartment,stage,lyrics}` and run `Kinetic - DJ Drop Template` in Resolve. It auto-detects the drop (or type it), plays apartment clips until the drop on beat-locked cuts, then fast stage cuts, and adds DROP/lyric markers, Text+ titles and a `timeline_lyrics.srt`. Unverified inside Resolve (title insertion and song trimming are best-effort).
