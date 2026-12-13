@@ -138,3 +138,77 @@ def srt(lines, t0, end, fps):
         rows.append("%d\n%s --> %s\n%s\n" % (n, f(max(0, a)), f(b), line))
         n += 1
     return "\n".join(rows)
+
+
+# ---------------------------------------------------------------- sync clips to the studio WAV
+
+def _envelope(path, rate=50, max_sec=None):
+    """Loudness envelope (log RMS) at `rate` Hz of any ffmpeg-readable file."""
+    import math
+    import kinetic_audio
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
+    ff = shutil.which("ffmpeg", path=env["PATH"])
+    if not ff:
+        raise RuntimeError("ffmpeg not found - install it (brew install ffmpeg)")
+    d = tempfile.mkdtemp()
+    tmp = os.path.join(d, "e.wav")
+    cmd = [ff, "-y", "-v", "error", "-i", path] + (["-t", str(max_sec)] if max_sec else []) + [
+        "-vn", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", tmp]
+    try:
+        subprocess.check_call(cmd, env=env)
+        samples, sr = kinetic_audio.load_wav_mono(tmp)
+    except Exception:
+        return []  # no audio track
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    n = max(1, sr // rate)
+    return [math.log1p(200 * (sum(x * x for x in samples[i:i + n]) / n) ** 0.5)
+            for i in range(0, len(samples) - n + 1, n)]
+
+
+def _pearson_best(song, clip, lags):
+    """Best (lag, r) of `clip` against `song` over the given lags."""
+    m = len(clip)
+    cm = sum(clip) / m
+    c = [x - cm for x in clip]
+    cn = sum(x * x for x in c) ** 0.5 or 1.0
+    best = (0, -1.0)
+    for lag in lags:
+        if lag < 0 or lag + m > len(song):
+            continue
+        w = song[lag:lag + m]
+        wm = sum(w) / m
+        num = sum(a * (b - wm) for a, b in zip(c, w))
+        wn = sum((b - wm) ** 2 for b in w) ** 0.5 or 1.0
+        r = num / (cn * wn)
+        if r > best[1]:
+            best = (lag, r)
+    return best
+
+
+def song_envelope(song_path):
+    return _envelope(song_path, 50)
+
+
+def align_clip(song_env, clip_path, max_sec=25, rate=50):
+    """Where the clip's own (recorded) audio sits in the studio song: (offset_sec, score 0..1).
+    clip time c  <->  song time c + offset. Coarse 10 Hz search, then 50 Hz refine."""
+    clip = _envelope(clip_path, rate, max_sec)
+    if len(clip) < rate * 3 or len(song_env) < len(clip):
+        return None, 0.0
+    k = rate // 10
+    down = lambda e: [sum(e[i:i + k]) / k for i in range(0, len(e) - k + 1, k)]
+    sc, cc = down(song_env), down(clip)
+    lag, r = _pearson_best(sc, cc, range(0, len(sc) - len(cc) + 1))
+    center = lag * k
+    lag2, r2 = _pearson_best(song_env, clip, range(center - 2 * k, center + 2 * k + 1))
+    return lag2 / float(rate), max(r, r2)
+
+
+def pick_synced(aligned, kind, t_start, t_end, rng, min_score=0.35):
+    """Choose a clip of `kind` whose recording covers song time [t_start, t_end].
+    aligned: list of dict(kind, offset, score, secs, ...). Returns the dict or None."""
+    ok = [a for a in aligned if a["kind"] == kind and a["score"] >= min_score
+          and t_start - a["offset"] >= 0 and t_end - a["offset"] <= a["secs"]]
+    return rng.choice(ok) if ok else None

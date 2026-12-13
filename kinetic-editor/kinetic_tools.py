@@ -444,7 +444,30 @@ def tool_dropset(v):
     deck = {"apartment": [], "stage": []}
     base = new.GetStartFrame()
     segs = []
+    aligned = []
+    if (v.get("sync") or "yes").lower().startswith("y"):
+        senv = ds.song_envelope(song)  # find where each recording sits in the studio song
+        for kind, lst in vids.items():
+            for c in lst:
+                path = c.GetClipProperty("File Path") or ""
+                cf = float(c.GetClipProperty("FPS") or fps)
+                off, score = ds.align_clip(senv, path) if path else (None, 0.0)
+                print("sync %s: %s -> offset %s score %.2f" % (kind, os.path.basename(path),
+                      "none" if off is None else "%.2fs" % off, score))
+                if off is not None:
+                    aligned.append({"kind": kind, "mpi": c, "offset": off, "score": score, "fps": cf,
+                                    "secs": _frames_of(c) / cf})
+    synced = 0
     for kind, rin, dur in cuts:
+        ts, te = t0 + rin / fps, t0 + (rin + dur) / fps
+        a_c = ds.pick_synced(aligned, kind, ts, te, rng)
+        if a_c:
+            sf = int(round((ts - a_c["offset"]) * a_c["fps"]))
+            ef = sf + max(1, int(round(dur / fps * a_c["fps"]))) - 1
+            segs.append({"mediaPoolItem": a_c["mpi"], "startFrame": sf, "endFrame": ef, "mediaType": 1,
+                         "trackIndex": 1, "recordFrame": base + rin})
+            synced += 1
+            continue
         if not deck[kind]:
             deck[kind] = vids[kind][:]
             rng.shuffle(deck[kind])
@@ -502,8 +525,8 @@ def tool_dropset(v):
                 except Exception:
                     pass
         note = "; lyrics: %d markers, %d Text+ titles, SRT -> %s" % (marked, titled, out)
-    return "Drop %s at %.1fs (%.0f BPM). %d of %d clips placed in '%s'%s" % (
-        how, drop, a["bpm"], len(got), len(segs), new.GetName(), note)
+    return "Drop %s at %.1fs (%.0f BPM). %d of %d clips placed in '%s' (%d synced to the song)%s" % (
+        how, drop, a["bpm"], len(got), len(segs), new.GetName(), synced, note)
 
 
 def _tc(tl, frame, fps):
@@ -671,6 +694,7 @@ TOOLS = {
                                      ("after", "Seconds after the drop", "30"),
                                      ("pre", "Beats per cut before drop", "4"), ("post", "Beats per cut after drop", "2"),
                                      ("perline", "Plain .txt lyrics: beats per line", "4"),
+                                     ("sync", "Match each clip's recorded audio to the song (yes/no)", "yes"),
                                      ("titles", "Add Text+ titles too (yes/no)", "yes"), ("seed", "Seed (blank = random)", "")],
                     tool_dropset),
     "organize": ("Media Organizer", [("mode", "Sort: type+orientation / type+length / type+date", "type+orientation"),

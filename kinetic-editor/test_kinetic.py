@@ -218,6 +218,14 @@ class DropSetTests(unittest.TestCase):
         r = ds.parse_lyrics("a\nb", [i * 0.5 for i in range(40)], 5.0, 4)
         self.assertEqual((r[0][0], r[1][0]), (5.0, 7.0))
 
+    def test_pick_synced(self):
+        import random
+        import kinetic_dropset as ds
+        al = [{"kind": "stage", "offset": 20.0, "score": 0.9, "secs": 15.0}]
+        self.assertIsNotNone(ds.pick_synced(al, "stage", 22.0, 25.0, random.Random(1)))
+        self.assertIsNone(ds.pick_synced(al, "stage", 36.0, 38.0, random.Random(1)))
+        self.assertIsNone(ds.pick_synced(al, "apartment", 22.0, 25.0, random.Random(1)))
+
 
 if __name__ == "__main__":
     unittest.main()
