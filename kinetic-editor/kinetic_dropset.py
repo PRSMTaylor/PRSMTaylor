@@ -67,7 +67,22 @@ def snap(beats, t):
     return min(range(len(beats)), key=lambda i: abs(beats[i] - t))
 
 
-def plan_cuts(beats, drop_t, fps, pre_beats=4, post_beats=2, lead_sec=12.0, post_sec=30.0):
+PHI = (1 + 5 ** 0.5) / 2
+
+
+def golden_steps(rng, total_beats, burst=1):
+    """Beat lengths of stage cuts in golden-ratio phrases: each phrase of P beats (5/8/13) is a run of
+    1-beat cuts for ~38% of it, then one hold for the other ~62%."""
+    steps, used = [], 0
+    while used < total_beats:
+        P = rng.choice([5, 8, 13])
+        hold = max(2, int(round(P / PHI)))
+        steps += [burst] * (P - hold) + [hold]
+        used += P
+    return steps
+
+
+def plan_cuts(beats, drop_t, fps, pre_beats=4, post_beats=2, lead_sec=12.0, post_sec=30.0, golden=False, rng=None):
     """-> (t0_seconds, [(kind, rec_in_frame, dur_frames)], drop_frame). The drop lands exactly on a cut,
     every cut is on a beat, and clips are back to back."""
     di = snap(beats, drop_t)
@@ -84,10 +99,19 @@ def plan_cuts(beats, drop_t, fps, pre_beats=4, post_beats=2, lead_sec=12.0, post
             k -= pre_beats
     pre.reverse()
     post = []
-    k = di + post_beats
-    while k < len(beats) and beats[k] - beats[di] <= post_sec + 1e-6:
-        post.append(k)
-        k += post_beats
+    if golden:
+        import random
+        k = di
+        for st in golden_steps(rng or random.Random(0), len(beats), post_beats):
+            k += st
+            if k >= len(beats) or beats[k] - beats[di] > post_sec + 1e-6:
+                break
+            post.append(k)
+    else:
+        k = di + post_beats
+        while k < len(beats) and beats[k] - beats[di] <= post_sec + 1e-6:
+            post.append(k)
+            k += post_beats
     marks = pre + post
     t0 = beats[marks[0]]
     fr = [int(round((beats[i] - t0) * fps)) for i in marks]
@@ -192,11 +216,16 @@ def _pearson_best(song, clip, lags):
     return best
 
 
+_ENV = {}
+
+
 def song_envelope(song_path):
-    return _envelope(song_path, 50)
+    if song_path not in _ENV:
+        _ENV[song_path] = _envelope(song_path, 100)
+    return _ENV[song_path]
 
 
-def align_clip(song_env, clip_path, max_sec=25, rate=50):
+def align_clip(song_env, clip_path, max_sec=25, rate=100):
     """Where the clip's own (recorded) audio sits in the studio song: (offset_sec, score 0..1).
     clip time c  <->  song time c + offset. Coarse 10 Hz search, then 50 Hz refine."""
     clip = _envelope(clip_path, rate, max_sec)
@@ -208,6 +237,11 @@ def align_clip(song_env, clip_path, max_sec=25, rate=50):
     lag, r = _pearson_best(sc, cc, range(0, len(sc) - len(cc) + 1))
     center = lag * k
     lag2, r2 = _pearson_best(song_env, clip, range(center - 2 * k, center + 2 * k + 1))
+    # transient refine: line up the attack edges (positive flux) to ~10 ms
+    flux = lambda e: [max(0.0, b - a) for a, b in zip(e, e[1:])] + [0.0]
+    lag3, r3 = _pearson_best(flux(song_env), flux(clip), range(lag2 - k, lag2 + k + 1))
+    if r3 > 0.2:
+        lag2 = lag3
     return lag2 / float(rate), max(r, r2)
 
 
@@ -287,6 +321,10 @@ STYLES = {
     "Slow burn > Held stage": {"pre": 8, "post": 4, "lead": 16, "about": "long shots both sides, stage shots hold a bar"},
     "Full apartment > Held stage": {"pre": 0, "post": 4, "lead": 12, "about": "uncut apartment take, then bar-long stage shots"},
     "Half-time": {"pre": 4, "post": 2, "lead": 12, "about": "a cut every bar, then every 2 beats"},
+    "Slow burn > Golden kinetic": {"pre": 8, "post": 1, "lead": 16, "golden": True,
+                                   "about": "long calm shots, then bursts and holds phrased on the golden ratio"},
+    "Full apartment > Golden kinetic": {"pre": 0, "post": 1, "lead": 12, "golden": True,
+                                        "about": "uncut apartment take, then golden-ratio bursts and holds"},
     "Learned from my examples": {"learned": True, "about": "pacing measured from templates/dj_drop/examples"},
 }
 
@@ -303,4 +341,60 @@ def song_votes(clip_paths, song_paths, min_score=0.35):
                 hits += 1
             best = max(best, sc)
         out[sp] = (hits, best)
+    return out
+
+
+def clip_color(path):
+    """Mean 'purpleness' of a clip's middle frame: (R+B)/2 - G. Purple lights > 0, white/neutral ~ 0."""
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
+    ff = shutil.which("ffmpeg", path=env["PATH"])
+    try:
+        r = subprocess.run([ff, "-v", "error", "-ss", "3", "-i", path, "-frames:v", "1", "-vf", "scale=1:1",
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, env=env, timeout=60)
+        if len(r.stdout) >= 3:
+            R, G, B = r.stdout[:3]
+            return (R + B) / 2.0 - G
+    except Exception:
+        pass
+    return None
+
+
+def assign_clips(clip_paths, song_paths, min_score=0.35, log=print):
+    """{clip: song or None}. Audio match first (the song playing in the clip); clips the audio can't place
+    are given to the song whose matched clips look most alike (purple lights vs white lights)."""
+    envs = {sp: song_envelope(sp) for sp in song_paths}
+    out, feats = {}, {}
+    for cp in clip_paths:
+        best, bs = None, 0.0
+        for sp in song_paths:
+            off, sc = align_clip(envs[sp], cp)
+            if off is not None and sc > bs:
+                best, bs = sp, sc
+        out[cp] = best if bs >= min_score else None
+        feats[cp] = clip_color(cp)
+    # Lighting is the most reliable tell: split clips into two colour clusters, then give each cluster the
+    # song most of its clips matched by audio.
+    vals = sorted(f for f in feats.values() if f is not None)
+    if len(song_paths) == 2 and len(vals) >= 4 and vals[-1] - vals[0] > 25:
+        cut = (vals[0] + vals[-1]) / 2.0
+        for _ in range(10):
+            lo = [x for x in vals if x <= cut]
+            hi = [x for x in vals if x > cut]
+            if not lo or not hi:
+                break
+            cut = (sum(lo) / len(lo) + sum(hi) / len(hi)) / 2.0
+        votes = {}
+        for cp, sp in out.items():
+            if sp and feats[cp] is not None:
+                votes.setdefault(feats[cp] > cut, {}).setdefault(sp, 0)
+                votes[feats[cp] > cut][sp] += 1
+        a, b = song_paths
+        score_a = votes.get(True, {}).get(a, 0) + votes.get(False, {}).get(b, 0)
+        score_b = votes.get(True, {}).get(b, 0) + votes.get(False, {}).get(a, 0)
+        bright_song, dim_song = (a, b) if score_a >= score_b else (b, a)
+        for cp in clip_paths:
+            if feats[cp] is not None:
+                out[cp] = bright_song if feats[cp] > cut else dim_song
+        log("  lighting split: purple/bright -> %s, white/dim -> %s" % (os.path.basename(bright_song), os.path.basename(dim_song)))
     return out

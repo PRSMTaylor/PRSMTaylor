@@ -226,6 +226,13 @@ class DropSetTests(unittest.TestCase):
         self.assertIsNone(ds.pick_synced(al, "stage", 36.0, 38.0, random.Random(1)))
         self.assertIsNone(ds.pick_synced(al, "apartment", 22.0, 25.0, random.Random(1)))
 
+    def test_golden_connected(self):
+        import random
+        b = [i * 0.4 for i in range(400)]
+        _, c, d = ds.plan_cuts(b, 40.0, 24.0, 8, 1, 16.0, 20.0, golden=True, rng=random.Random(2))
+        self.assertTrue(all(x[1] + x[2] == y[1] for x, y in zip(c, c[1:])))
+        self.assertTrue(len({x[2] for x in c if x[0] == "stage"}) > 1)
+
     def test_full_apartment_is_one_shot(self):
         import kinetic_dropset as ds
         beats = [i * 0.5 for i in range(200)]

@@ -444,25 +444,65 @@ def tool_dropset(v):
         clips = _dj_clips(pool, None, v.get("apartment"), "Apartment", os.path.join(ds.TEMPLATE_DIR, "apartment"))
         paths = [c.GetClipProperty("File Path") for c in clips if c.GetClipProperty("File Path")]
         print("DJ Drop: detecting which song is in %d apartment clips" % len(paths))
-        votes = ds.song_votes(paths[:12], songs)
-        for sg, (n, best) in votes.items():
-            print("  %s: %d clips match (best %.2f)" % (os.path.basename(sg), n, best))
-        top = max(votes, key=lambda k: votes[k])
-        if votes[top][0] == 0:
+        assign = ds.assign_clips(paths, songs)
+        counts = {sg: sum(1 for x in assign.values() if x == sg) for sg in songs}
+        for sg, n in counts.items():
+            print("  %s: %d apartment clips" % (os.path.basename(sg), n))
+        top = max(counts, key=lambda k: counts[k])
+        if counts[top] == 0:
             raise RuntimeError("No song matched the apartment clips - pick the song by hand")
         songs = [top]
+        v = dict(v, _assign=assign)
         note = "(auto-detected from the apartment clips) "
     elif spec and spec.lower() != "all":
         direct = ds.files_in(spec, ds.AUDIO_EXT)
         songs = direct or [x for x in songs if spec.lower() in os.path.basename(x).lower()]
     if not songs:
         raise RuntimeError("No song found: put WAVs in %s" % os.path.join(ds.TEMPLATE_DIR, "song"))
+    if "_assign" not in v:
+        every = ds.files_in(os.path.join(ds.TEMPLATE_DIR, "song"), ds.AUDIO_EXT)
+        if len(every) > 1:
+            pool = _project().GetMediaPool()
+            clips = (_dj_clips(pool, None, v.get("apartment"), "Apartment", os.path.join(ds.TEMPLATE_DIR, "apartment"))
+                     + _dj_clips(pool, None, v.get("stage"), "Stage", os.path.join(ds.TEMPLATE_DIR, "stage")))
+            print("DJ Drop: sorting %d clips by the song playing in them" % len(clips))
+            v = dict(v, _assign=ds.assign_clips([c.GetClipProperty("File Path") for c in clips
+                                                 if c.GetClipProperty("File Path")], every))
     out = []
     for sg in songs:
         w = dict(v)
         w["_song"] = sg
         out.append("[%s] %s%s" % (os.path.basename(sg), note, _dropset_one(w)))
     return "\n".join(out)
+
+
+def _src_len(dur, fps, cf, connect):
+    """Source frames needed to fill `dur` timeline frames. With `connect` we overshoot by 2 frames (the next
+    clip overwrites the overlap), so rounding or a frame-rate mismatch can never leave a hole."""
+    import math
+    return max(1, int(math.ceil(dur * cf / fps)) + (2 if connect else 0))
+
+
+def _close_gaps(tl, pool, segs):
+    items = sorted(tl.GetItemListInTrack("video", 1) or [], key=lambda i: i.GetStart())
+    fixed = 0
+    for a, b in zip(items, items[1:]):
+        gap = b.GetStart() - (a.GetStart() + a.GetDuration())
+        if gap <= 0:
+            continue
+        sg = next((s for s in segs if s["recordFrame"] == a.GetStart()), None)
+        if sg:
+            try:
+                pool.AppendToTimeline([dict(sg, endFrame=sg["endFrame"] + gap + 2)])
+                fixed += 1
+            except Exception:
+                pass
+    left = 0
+    items = sorted(tl.GetItemListInTrack("video", 1) or [], key=lambda i: i.GetStart())
+    for a, b in zip(items, items[1:]):
+        if b.GetStart() > a.GetStart() + a.GetDuration():
+            left += 1
+    print("DJ Drop: tried to close %d gap(s), %d left" % (fixed, left))
 
 
 def _dropset_one(v):
@@ -485,7 +525,7 @@ def _dropset_one(v):
     print("DJ Drop: song %s" % os.path.basename(song))
     preset = ds.STYLES.get(v.get("style") or "", {})
     style = (ds.load_style() or {}) if (preset.get("learned") or not preset) else {}
-    style = dict(style, **{k: x for k, x in preset.items() if k in ("pre", "post", "lead")})
+    style = dict(style, **{k: x for k, x in preset.items() if k in ("pre", "post", "lead", "golden")})
     if style:
         print("Using pacing learned from your examples:", style)
     print("DJ Drop: analysing song")
@@ -507,7 +547,10 @@ def _dropset_one(v):
         raise RuntimeError("Could not create the new timeline")
     project.SetCurrentTimeline(new)
     fps = _fps(new)
-    t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail)
+    gold = (v.get("golden") or "").strip().lower()
+    gold = gold.startswith("y") if gold else bool(style.get("golden"))
+    rng = random.Random(int(v["seed"]) if v.get("seed") else None)
+    t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail, golden=gold, rng=rng)
     print("DJ Drop: importing clips into the media pool (can take a minute)")
     vids = {"apartment": _dj_clips(pool, project, v.get("apartment"), "Apartment", tdir("apartment")),
             "stage": _dj_clips(pool, project, v.get("stage"), "Stage", tdir("stage"))}
@@ -515,7 +558,14 @@ def _dropset_one(v):
         if not lst:
             raise RuntimeError("No %s clips: add them to templates/dj_drop/%s, a media pool bin named '%s', "
                                "or type selected / bin:Name" % (k, k, k.title()))
-    rng = random.Random(int(v["seed"]) if v.get("seed") else None)
+    assign = v.get("_assign")
+    if assign:  # each song only gets the clips recorded with it (purple-light clips vs white-light clips)
+        for k in vids:
+            mine = [c for c in vids[k] if assign.get(c.GetClipProperty("File Path")) in (song, None)]
+            if mine:
+                vids[k] = mine
+        print("DJ Drop: %d apartment / %d stage clips belong to this song" % (len(vids["apartment"]), len(vids["stage"])))
+    connect = (v.get("connect") or "yes").lower().startswith("y")
     deck = {"apartment": [], "stage": []}
     base = new.GetStartFrame()
     segs = []
@@ -539,7 +589,7 @@ def _dropset_one(v):
         a_c = ds.pick_synced(aligned, kind, ts, te, rng)
         if a_c:
             sf = int(round((ts - a_c["offset"]) * a_c["fps"]))
-            ef = sf + max(1, int(round(dur / fps * a_c["fps"]))) - 1
+            ef = sf + _src_len(dur, fps, a_c["fps"], connect) - 1
             segs.append({"mediaPoolItem": a_c["mpi"], "startFrame": sf, "endFrame": ef, "mediaType": 1,
                          "trackIndex": 1, "recordFrame": base + rin})
             synced += 1
@@ -549,7 +599,8 @@ def _dropset_one(v):
             rng.shuffle(deck[kind])
         c = deck[kind].pop()
         total = _frames_of(c)
-        d = min(dur, total)
+        cf = float(c.GetClipProperty("FPS") or fps)
+        d = min(_src_len(dur, fps, cf, connect), total)
         st = rng.randrange(0, max(1, total - d))
         segs.append({"mediaPoolItem": c, "startFrame": st, "endFrame": st + d - 1, "mediaType": 1, "trackIndex": 1,
                      "recordFrame": base + rin})
@@ -573,6 +624,8 @@ def _dropset_one(v):
         got = new.GetItemListInTrack("video", 1) or []
     if not got:
         raise RuntimeError("Resolve placed no clips in the new timeline")
+    if connect:
+        _close_gaps(new, pool, segs)
     new.AddMarker(drop_fr, "Red", "DROP", "stage clips start here", 1, "kinetic")
     # lyrics
     note = ""
@@ -771,6 +824,8 @@ TOOLS = {
                                      ("after", "Seconds after the drop", "30"),
                                      ("pre", "Beats per cut before drop (blank = learned)", ""), ("post", "Beats per cut after drop (blank = learned)", ""),
                                      ("perline", "Plain .txt lyrics: beats per line", "4"),
+                                     ("golden", "Golden-ratio stage phrasing yes/no (blank = style)", ""),
+                                     ("connect", "Fully connect clips, no gaps (yes/no)", "yes"),
                                      ("sync", "Match each clip's recorded audio to the song (yes/no)", "yes"),
                                      ("titles", "Add Text+ titles too (yes/no)", "yes"), ("seed", "Seed (blank = random)", "")],
                     tool_dropset),

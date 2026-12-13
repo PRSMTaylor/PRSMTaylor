@@ -25,3 +25,5 @@ TWO SONGS: every WAV in song/ gets its own timeline ("DJ Drop - songname"). Type
 STYLES + SONG PICKER: the tool window has a Style list (Slow burn > Kinetic, Full apartment > Kinetic, Every beat,
 Build up, Held stage ..., Learned from my examples) and a Song list (auto-detect from the apartment clips, all songs,
 or one song). Fields left blank use the style; type a value to override it.
+
+Extras: 'Golden kinetic' styles phrase stage cuts as bursts + holds on the golden ratio. With 2+ songs, apartment clips are sorted per song (audio match + lighting). 'connect' = yes overlaps clips slightly so there are no gaps.
