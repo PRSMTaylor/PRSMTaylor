@@ -456,7 +456,9 @@ def _dropset_one(v):
     import kinetic_audio
     import kinetic_dropset as ds
     ds.ensure_template_dirs()
-    project, _tl = _need_tl()
+    project = _project()
+    if not project:
+        raise RuntimeError("Open a project first")
     pool = project.GetMediaPool()
     tdir = lambda slot: os.path.join(ds.TEMPLATE_DIR, slot)
     song = v["_song"]
