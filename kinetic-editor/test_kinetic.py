@@ -226,6 +226,14 @@ class DropSetTests(unittest.TestCase):
         self.assertIsNone(ds.pick_synced(al, "stage", 36.0, 38.0, random.Random(1)))
         self.assertIsNone(ds.pick_synced(al, "apartment", 22.0, 25.0, random.Random(1)))
 
+    def test_full_apartment_is_one_shot(self):
+        import kinetic_dropset as ds
+        beats = [i * 0.5 for i in range(200)]
+        _, cuts, drop_fr = ds.plan_cuts(beats, 30.0, 24.0, 0, 1, 12.0, 4.0)
+        self.assertEqual([k for k, _, _ in cuts].count("apartment"), 1)
+        self.assertEqual(cuts[0][2], 288)
+        self.assertEqual(drop_fr, 288)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,12 +71,17 @@ def plan_cuts(beats, drop_t, fps, pre_beats=4, post_beats=2, lead_sec=12.0, post
     """-> (t0_seconds, [(kind, rec_in_frame, dur_frames)], drop_frame). The drop lands exactly on a cut,
     every cut is on a beat, and clips are back to back."""
     di = snap(beats, drop_t)
-    pre_beats, post_beats = max(1, int(pre_beats)), max(1, int(post_beats))
+    pre_beats, post_beats = int(pre_beats), max(1, int(post_beats))
     pre = [di]
-    k = di - pre_beats
-    while k >= 0 and beats[di] - beats[k] <= lead_sec + 1e-6:
-        pre.append(k)
-        k -= pre_beats
+    if pre_beats <= 0:  # one uncut apartment shot straight into the drop
+        k = snap(beats[:di + 1], beats[di] - lead_sec)
+        if k < di:
+            pre.append(k)
+    else:
+        k = di - pre_beats
+        while k >= 0 and beats[di] - beats[k] <= lead_sec + 1e-6:
+            pre.append(k)
+            k -= pre_beats
     pre.reverse()
     post = []
     k = di + post_beats
@@ -269,3 +274,33 @@ def load_style(auto_learn=True):
             return json.load(f)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- styles
+
+# pre = beats per apartment cut (0 = one uncut shot), post = beats per stage cut, lead = seconds before drop
+STYLES = {
+    "Slow burn > Kinetic": {"pre": 8, "post": 1, "lead": 16, "about": "long calm apartment shots, then a cut on every beat"},
+    "Full apartment > Kinetic": {"pre": 0, "post": 1, "lead": 12, "about": "one uncut apartment take into the drop, then cut every beat"},
+    "Every beat (all kinetic)": {"pre": 1, "post": 1, "lead": 8, "about": "cut on every beat before and after the drop"},
+    "Build up > Kinetic": {"pre": 4, "post": 1, "lead": 12, "about": "a cut every bar, then every beat"},
+    "Slow burn > Held stage": {"pre": 8, "post": 4, "lead": 16, "about": "long shots both sides, stage shots hold a bar"},
+    "Full apartment > Held stage": {"pre": 0, "post": 4, "lead": 12, "about": "uncut apartment take, then bar-long stage shots"},
+    "Half-time": {"pre": 4, "post": 2, "lead": 12, "about": "a cut every bar, then every 2 beats"},
+    "Learned from my examples": {"learned": True, "about": "pacing measured from templates/dj_drop/examples"},
+}
+
+
+def song_votes(clip_paths, song_paths, min_score=0.35):
+    """{song: (clips matched, best score)} - which song is playing in the recorded clips."""
+    out = {}
+    for sp in song_paths:
+        env = song_envelope(sp)
+        hits, best = 0, 0.0
+        for cp in clip_paths:
+            off, sc = align_clip(env, cp)
+            if off is not None and sc >= min_score:
+                hits += 1
+            best = max(best, sc)
+        out[sp] = (hits, best)
+    return out

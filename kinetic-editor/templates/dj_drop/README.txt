@@ -21,3 +21,7 @@ CLIPS YOU ADDED IN DAVINCI: make media pool bins named "Apartment" and "Stage" (
 "selected" in the field, or "bin:MyBin"). No file copying needed.
 
 TWO SONGS: every WAV in song/ gets its own timeline ("DJ Drop - songname"). Type part of a name to build just one.
+
+STYLES + SONG PICKER: the tool window has a Style list (Slow burn > Kinetic, Full apartment > Kinetic, Every beat,
+Build up, Held stage ..., Learned from my examples) and a Song list (auto-detect from the apartment clips, all songs,
+or one song). Fields left blank use the style; type a value to override it.

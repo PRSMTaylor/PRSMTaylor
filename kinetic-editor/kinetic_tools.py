@@ -438,7 +438,21 @@ def tool_dropset(v):
     ds.ensure_template_dirs()
     spec = (v.get("song") or "").strip()
     songs = ds.files_in(os.path.join(ds.TEMPLATE_DIR, "song"), ds.AUDIO_EXT)
-    if spec and spec.lower() != "all":
+    note = ""
+    if spec.lower().startswith("auto"):
+        pool = _project().GetMediaPool()
+        clips = _dj_clips(pool, None, v.get("apartment"), "Apartment", os.path.join(ds.TEMPLATE_DIR, "apartment"))
+        paths = [c.GetClipProperty("File Path") for c in clips if c.GetClipProperty("File Path")]
+        print("DJ Drop: detecting which song is in %d apartment clips" % len(paths), flush=True)
+        votes = ds.song_votes(paths[:12], songs)
+        for sg, (n, best) in votes.items():
+            print("  %s: %d clips match (best %.2f)" % (os.path.basename(sg), n, best))
+        top = max(votes, key=lambda k: votes[k])
+        if votes[top][0] == 0:
+            raise RuntimeError("No song matched the apartment clips - pick the song by hand")
+        songs = [top]
+        note = "(auto-detected from the apartment clips) "
+    elif spec and spec.lower() != "all":
         direct = ds.files_in(spec, ds.AUDIO_EXT)
         songs = direct or [x for x in songs if spec.lower() in os.path.basename(x).lower()]
     if not songs:
@@ -447,7 +461,7 @@ def tool_dropset(v):
     for sg in songs:
         w = dict(v)
         w["_song"] = sg
-        out.append("[%s] %s" % (os.path.basename(sg), _dropset_one(w)))
+        out.append("[%s] %s%s" % (os.path.basename(sg), note, _dropset_one(w)))
     return "\n".join(out)
 
 
@@ -469,7 +483,9 @@ def _dropset_one(v):
             raise RuntimeError("No %s clips: put videos in templates/dj_drop/%s or make a media pool bin named '%s'"
                                % (slot, slot, slot.title()))
     print("DJ Drop: song %s" % os.path.basename(song), flush=True)
-    style = ds.load_style() or {}
+    preset = ds.STYLES.get(v.get("style") or "", {})
+    style = (ds.load_style() or {}) if (preset.get("learned") or not preset) else {}
+    style = dict(style, **{k: x for k, x in preset.items() if k in ("pre", "post", "lead")})
     if style:
         print("Using pacing learned from your examples:", style)
     print("DJ Drop: analysing song", flush=True)
@@ -785,7 +801,65 @@ def _load():
         return {}
 
 
+def _run_dropset_ui():
+    import kinetic_dropset as ds
+    ds.ensure_template_dirs()
+    saved = _load().get("dropset", {})
+    songs = ds.files_in(os.path.join(ds.TEMPLATE_DIR, "song"), ds.AUDIO_EXT)
+    song_opts = ["Auto-detect from apartment clips", "All songs (one timeline each)"] + [os.path.basename(x) for x in songs]
+    style_opts = list(ds.STYLES)
+    ui = _env["fusion"].UIManager
+    disp = _env["bmd"].UIDispatcher(ui)
+    fields = [f for f in TOOLS["dropset"][1] if f[0] not in ("song",)]
+    rows = []
+    for k, label, default in fields:
+        rows.append(ui.Label({"Text": label, "Weight": 0}))
+        rows.append(ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0}))
+    win = disp.AddWindow({"ID": "kt_dropset", "WindowTitle": "KINETIC - DJ Drop Template", "StyleSheet": CSS,
+                          "Geometry": [300, 100, 560, 260 + 52 * len(fields)]}, [
+        ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": "DJ DROP TEMPLATE", "Weight": 0}),
+                                   ui.Label({"Text": "Style", "Weight": 0}), ui.ComboBox({"ID": "style", "Weight": 0}),
+                                   ui.Label({"ID": "about", "Text": "", "Weight": 0}),
+                                   ui.Label({"Text": "Song", "Weight": 0}), ui.ComboBox({"ID": "song", "Weight": 0})] + rows + [
+            ui.Button({"ID": "go", "Text": "BUILD", "Weight": 0}),
+            ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
+    items = win.GetItems()
+    items["style"].AddItems(style_opts)
+    items["song"].AddItems(song_opts)
+    items["style"].CurrentIndex = min(len(style_opts) - 1, int(saved.get("_style", 0)))
+    items["song"].CurrentIndex = min(len(song_opts) - 1, int(saved.get("_song", 0)))
+
+    def about(ev=None):
+        items["about"].Text = ds.STYLES[style_opts[items["style"].CurrentIndex]]["about"]
+
+    def go(ev):
+        vals = {k: items["f_" + k].Text.strip() for k, _, _ in fields}
+        si, ci = items["style"].CurrentIndex, items["song"].CurrentIndex
+        vals["style"] = style_opts[si]
+        vals["song"] = "auto" if ci == 0 else "all" if ci == 1 else songs[ci - 2]
+        data = _load()
+        data["dropset"] = dict(vals, _style=si, _song=ci)
+        with open(CFG, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        items["status"].Text = "Working... (watch Workspace > Console)"
+        try:
+            items["status"].Text = tool_dropset(vals)
+        except Exception as e:
+            items["status"].Text = "Error: %s" % e
+        print(items["status"].Text)
+
+    win.On.go.Clicked = go
+    win.On.style.CurrentIndexChanged = about
+    win.On["kt_dropset"].Close = lambda ev: disp.ExitLoop()
+    about()
+    win.Show()
+    disp.RunLoop()
+    win.Hide()
+
+
 def run(key):
+    if key == "dropset":
+        return _run_dropset_ui()
     title, fields, fn = TOOLS[key]
     saved = _load().get(key, {})
     ui = _env["fusion"].UIManager
