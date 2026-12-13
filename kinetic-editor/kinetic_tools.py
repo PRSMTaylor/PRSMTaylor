@@ -856,6 +856,16 @@ def _load():
         return {}
 
 
+def _field_rows(ui, fields, saved, cols=2):
+    """Compact form: label above field in a cell, `cols` cells per row, so the window stays short."""
+    cells = []
+    for k, label, default in fields:
+        cells.append(ui.VGroup({"Spacing": 0, "Weight": 1}, [
+            ui.Label({"Text": label, "Weight": 0, "MaximumSize": [4000, 18]}),
+            ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0, "MaximumSize": [4000, 26]})]))
+    return [ui.HGroup({"Spacing": 8, "Weight": 0}, cells[i:i + cols]) for i in range(0, len(cells), cols)]
+
+
 def _run_dropset_ui():
     import kinetic_dropset as ds
     ds.ensure_template_dirs()
@@ -866,16 +876,14 @@ def _run_dropset_ui():
     ui = _env["fusion"].UIManager
     disp = _env["bmd"].UIDispatcher(ui)
     fields = [f for f in TOOLS["dropset"][1] if f[0] not in ("song",)]
-    rows = []
-    for k, label, default in fields:
-        rows.append(ui.Label({"Text": label, "Weight": 0}))
-        rows.append(ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0}))
+    rows = _field_rows(ui, fields, saved)
     win = disp.AddWindow({"ID": "kt_dropset", "WindowTitle": "KINETIC - DJ Drop Template", "StyleSheet": CSS,
-                          "Geometry": [300, 100, 560, 260 + 52 * len(fields)]}, [
+                          "Geometry": [200, 60, 760, 300 + 25 * len(fields)]}, [
         ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": "DJ DROP TEMPLATE", "Weight": 0}),
-                                   ui.Label({"Text": "Style", "Weight": 0}), ui.ComboBox({"ID": "style", "Weight": 0}),
-                                   ui.Label({"ID": "about", "Text": "", "Weight": 0}),
-                                   ui.Label({"Text": "Song", "Weight": 0}), ui.ComboBox({"ID": "song", "Weight": 0})] + rows + [
+                                   ui.HGroup({"Spacing": 8, "Weight": 0}, [
+                                       ui.VGroup({"Spacing": 0}, [ui.Label({"Text": "Style", "Weight": 0}), ui.ComboBox({"ID": "style", "Weight": 0})]),
+                                       ui.VGroup({"Spacing": 0}, [ui.Label({"Text": "Song", "Weight": 0}), ui.ComboBox({"ID": "song", "Weight": 0})])]),
+                                   ui.Label({"ID": "about", "Text": "", "Weight": 0})] + rows + [
             ui.Button({"ID": "go", "Text": "BUILD", "Weight": 0}),
             ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
     items = win.GetItems()
@@ -919,12 +927,9 @@ def run(key):
     saved = _load().get(key, {})
     ui = _env["fusion"].UIManager
     disp = _env["bmd"].UIDispatcher(ui)
-    rows = []
-    for k, label, default in fields:
-        rows.append(ui.Label({"Text": label, "Weight": 0}))
-        rows.append(ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0}))
+    rows = _field_rows(ui, fields, saved)
     win = disp.AddWindow({"ID": "kt_" + key, "WindowTitle": "KINETIC - " + title, "StyleSheet": CSS,
-                          "Geometry": [300, 200, 520, 150 + 56 * len(fields)]}, [
+                          "Geometry": [200, 100, 700, 160 + 30 * len(fields)]}, [
         ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": title.upper(), "Weight": 0})] + rows + [
             ui.Button({"ID": "go", "Text": "RUN", "Weight": 0}),
             ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
