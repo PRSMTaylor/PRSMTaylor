@@ -443,7 +443,7 @@ def tool_dropset(v):
         pool = _project().GetMediaPool()
         clips = _dj_clips(pool, None, v.get("apartment"), "Apartment", os.path.join(ds.TEMPLATE_DIR, "apartment"))
         paths = [c.GetClipProperty("File Path") for c in clips if c.GetClipProperty("File Path")]
-        print("DJ Drop: detecting which song is in %d apartment clips" % len(paths), flush=True)
+        print("DJ Drop: detecting which song is in %d apartment clips" % len(paths))
         votes = ds.song_votes(paths[:12], songs)
         for sg, (n, best) in votes.items():
             print("  %s: %d clips match (best %.2f)" % (os.path.basename(sg), n, best))
@@ -482,13 +482,13 @@ def _dropset_one(v):
                 and not _find_bin(_project().GetMediaPool().GetRootFolder(), slot.title()):
             raise RuntimeError("No %s clips: put videos in templates/dj_drop/%s or make a media pool bin named '%s'"
                                % (slot, slot, slot.title()))
-    print("DJ Drop: song %s" % os.path.basename(song), flush=True)
+    print("DJ Drop: song %s" % os.path.basename(song))
     preset = ds.STYLES.get(v.get("style") or "", {})
     style = (ds.load_style() or {}) if (preset.get("learned") or not preset) else {}
     style = dict(style, **{k: x for k, x in preset.items() if k in ("pre", "post", "lead")})
     if style:
         print("Using pacing learned from your examples:", style)
-    print("DJ Drop: analysing song", flush=True)
+    print("DJ Drop: analysing song")
     a = kinetic_audio.analyze(song, bpm=float(v["bpm"]) if v.get("bpm") else None)
     beats = a["beats"]
     drop = _mmss(v.get("drop"))
@@ -508,7 +508,7 @@ def _dropset_one(v):
     project.SetCurrentTimeline(new)
     fps = _fps(new)
     t0, cuts, drop_fr = ds.plan_cuts(beats, drop, fps, pre, post, lead, tail)
-    print("DJ Drop: importing clips into the media pool (can take a minute)", flush=True)
+    print("DJ Drop: importing clips into the media pool (can take a minute)")
     vids = {"apartment": _dj_clips(pool, project, v.get("apartment"), "Apartment", tdir("apartment")),
             "stage": _dj_clips(pool, project, v.get("stage"), "Stage", tdir("stage"))}
     for k, lst in vids.items():
@@ -521,7 +521,7 @@ def _dropset_one(v):
     segs = []
     aligned = []
     if (v.get("sync") or "yes").lower().startswith("y"):
-        print("DJ Drop: syncing %d clips to the song" % sum(len(x) for x in vids.values()), flush=True)
+        print("DJ Drop: syncing %d clips to the song" % sum(len(x) for x in vids.values()))
         senv = ds.song_envelope(song)  # find where each recording sits in the studio song
         for kind, lst in vids.items():
             for c in lst:
@@ -559,7 +559,7 @@ def _dropset_one(v):
         s_in = int(round(t0 * fps))
         pool.AppendToTimeline([{"mediaPoolItem": songs[0], "startFrame": s_in, "endFrame": s_in + end - 1,
                                 "mediaType": 2, "trackIndex": 1, "recordFrame": base}])
-    print("DJ Drop: placing %d clips" % len(segs), flush=True)
+    print("DJ Drop: placing %d clips" % len(segs))
     pool.AppendToTimeline(segs)
     got = new.GetItemListInTrack("video", 1) or []
     if len(got) < len(segs):
