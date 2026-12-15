@@ -558,12 +558,17 @@ def _dropset_one(v):
         if not lst:
             raise RuntimeError("No %s clips: add them to templates/dj_drop/%s, a media pool bin named '%s', "
                                "or type selected / bin:Name" % (k, k, k.title()))
+    # a mixed "Stage" bin may hold apartment clips: the drop must only use festival footage
+    apt = {c.GetClipProperty("File Path") for c in vids["apartment"]}
+    apt |= {x for x in ds.files_in(tdir("apartment"), ds.VIDEO_EXT)}
+    clean = [c for c in vids["stage"] if c.GetClipProperty("File Path") not in apt]
+    if clean:
+        vids["stage"] = clean
     assign = v.get("_assign")
-    if assign:  # each song only gets the clips recorded with it (purple-light clips vs white-light clips)
-        for k in vids:
-            mine = [c for c in vids[k] if assign.get(c.GetClipProperty("File Path")) in (song, None)]
-            if mine:
-                vids[k] = mine
+    if assign:  # apartment clips only get the song they were recorded with (purple vs white lights)
+        mine = [c for c in vids["apartment"] if assign.get(c.GetClipProperty("File Path")) in (song, None)]
+        if mine:
+            vids["apartment"] = mine
         print("DJ Drop: %d apartment / %d stage clips belong to this song" % (len(vids["apartment"]), len(vids["stage"])))
     connect = (v.get("connect") or "yes").lower().startswith("y")
     deck = {"apartment": [], "stage": []}
