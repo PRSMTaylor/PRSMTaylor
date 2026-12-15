@@ -68,6 +68,16 @@ def to_fcpxml(tl, name="Kinetic Edit", level=2):
     def r(frames):
         return "%d/%ds" % (int(round(frames)) * d, n)
 
+    from fractions import Fraction
+
+    def tcs(i):
+        return Fraction(tl.sources[i].tc or 0.0).limit_denominator(100000)
+
+    def rt(frames, i):
+        # source time = the file's start timecode + offset (Resolve matches the clip by timecode)
+        v = Fraction(int(round(frames)) * d, n) + tcs(i)
+        return "%d/%ds" % (v.numerator, v.denominator)
+
     root = ET.Element("fcpxml", version="1.8")
     res = ET.SubElement(root, "resources")
     ET.SubElement(res, "format", id="r0", name="FFVideoFormatCustom",
@@ -80,7 +90,7 @@ def to_fcpxml(tl, name="Kinetic Edit", level=2):
             ET.SubElement(res, "format", id=fid, name="FFVideoFormatCustom",
                           frameDuration="%d/%ds" % (sd, sn), width=str(s.width), height=str(s.height))
         ET.SubElement(res, "asset", id="a%d" % i, name=s.name or Path(s.path).stem,
-                      src=Path(os.path.abspath(s.path)).as_uri(), start="0s",
+                      src=Path(os.path.abspath(s.path)).as_uri(), start=rt(0, i),
                       duration=r(s.duration * tl.fps), hasVideo="1", format=fid)
     lib = ET.SubElement(root, "library")
     ev = ET.SubElement(lib, "event", name=name)
@@ -120,7 +130,7 @@ def to_fcpxml(tl, name="Kinetic Edit", level=2):
         src = tl.sources[c.source]
         el = ET.SubElement(spine, "asset-clip", ref="a%d" % c.source,
                            offset=r(c.rec_in), name=src.name or Path(src.path).stem,
-                           start=r(c.src_in), duration=r(c.rec_dur), format="r0", tcFormat="NDF")
+                           start=rt(c.src_in, c.source), duration=r(c.rec_dur), format="r0", tcFormat="NDF")
         els.append(el)
         if c.src_dur != c.rec_dur:
             tm = ET.SubElement(el, "timeMap")
@@ -137,25 +147,25 @@ def to_fcpxml(tl, name="Kinetic Edit", level=2):
                 if t in seen:
                     continue
                 seen.add(t)
-                ET.SubElement(tm, "timept", time=r(t), value=r(c.src_in + v),
+                ET.SubElement(tm, "timept", time=r(t), value=rt(c.src_in + v, c.source),
                               interp="smooth2" if c.speed_keys else "linear")
         if level < 1:
             ET.SubElement(el, "adjust-volume", amount="-96dB")
             continue
         for e in c.effects:
             if level >= 2 and e.kind == "crash_zoom":  # scale only: never slide the picture on X/Y
-                _transform(el, c, e, r, local)
+                _transform(el, c, e, lambda f, c=c: rt(f, c.source), local)
         ET.SubElement(el, "adjust-volume", amount="-96dB")  # never use the footage's own audio
         for e in c.effects:
             off = min(e.offset, max(0, c.src_dur - 1))
-            ET.SubElement(el, "marker", start=r(c.src_in + off), duration=r(1),
+            ET.SubElement(el, "marker", start=rt(c.src_in + off, c.source), duration=r(1),
                           value="FX %s %s" % (e.kind, e.params))
         if c.palette:
-            ET.SubElement(el, "marker", start=r(c.src_in), duration=r(1), value="PALETTE %s" % c.palette)
+            ET.SubElement(el, "marker", start=rt(c.src_in, c.source), duration=r(1), value="PALETTE %s" % c.palette)
         for m in tl.markers:
             if c.rec_in <= m.frame < c.rec_out:
                 off = min(m.frame - c.rec_in, max(0, c.src_dur - 1))
-                ET.SubElement(el, "marker", start=r(c.src_in + off), duration=r(1),
+                ET.SubElement(el, "marker", start=rt(c.src_in + off, c.source), duration=r(1),
                               value="SFX %s" % m.name)
 
     # connected clips: layered SFX on audio lanes (negative), overlays on video lane 1
@@ -164,14 +174,14 @@ def to_fcpxml(tl, name="Kinetic Edit", level=2):
         pc = tl.clips[i]
         aid = asset_for(s["file"], True, s["dur"])
         ac = ET.SubElement(els[i], "asset-clip", ref=aid, lane=str(-s["lane"]),
-                           offset=r(local(pc, s["frame"])), name=Path(s["file"]).stem,
+                           offset=rt(local(pc, s["frame"]), pc.source), name=Path(s["file"]).stem,
                            start="0s", duration=r(s["dur"]), tcFormat="NDF", audioRole="effects")
         ET.SubElement(ac, "adjust-volume", amount="%gdB" % s.get("gain_db", 0))
     for o in sorted(tl.overlay_clips if level >= 2 else [], key=lambda o: o["frame"]):
         i = parent_of(o["frame"])
         pc = tl.clips[i]
         aid = asset_for(o["file"], False, o["dur"])
-        oc = ET.SubElement(els[i], "asset-clip", ref=aid, lane="1", offset=r(local(pc, o["frame"])),
+        oc = ET.SubElement(els[i], "asset-clip", ref=aid, lane="1", offset=rt(local(pc, o["frame"]), pc.source),
                            name=Path(o["file"]).stem, start="0s", duration=r(o["dur"]), format="r0",
                            tcFormat="NDF")
         ET.SubElement(oc, "adjust-blend", amount="%g" % o.get("opacity", 1.0))

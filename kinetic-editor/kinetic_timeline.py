@@ -47,6 +47,7 @@ class Source:
     fps: float = 0.0  # 0 = same as timeline
     width: int = 0
     height: int = 0
+    tc: float = 0.0  # source start timecode in seconds (Resolve needs it to find the media)
 
 
 @dataclass

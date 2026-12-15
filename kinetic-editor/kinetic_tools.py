@@ -742,6 +742,20 @@ def tool_proxy(v):
     return msg + (" | " + first_err if first_err else "")
 
 
+def _start_tc(mpi, fallback_fps):
+    """Source start timecode of a clip in seconds (e.g. DJI clips start at 12:23:00:00, not 0)."""
+    try:
+        tc = str(mpi.GetClipProperty("Start TC") or "")
+        cfps = float(mpi.GetClipProperty("FPS") or fallback_fps)
+        h, m, s, f = [int(x) for x in re.split(r"[:;]", tc)]
+        n = int(round(cfps))
+        frames = ((h * 3600 + m * 60 + s) * n) + f
+        num, den = {24: (1001, 24000), 30: (1001, 30000), 60: (1001, 60000)}.get(n, (1, n)) if abs(cfps - n) > 0.01 else (1, n)
+        return frames * num / float(den)
+    except Exception:
+        return 0.0
+
+
 def tool_ramp(v):
     sys.path.insert(0, HERE)
     from kinetic_timeline import Clip, Source, Timeline, source_frames
@@ -764,7 +778,8 @@ def tool_ramp(v):
         if path not in index:
             index[path] = len(sources)
             res = str(mpi.GetClipProperty("Resolution") or "0x0").split("x")
-            sources.append(Source(path, total / fps, os.path.basename(path), 0.0, int(res[0]), int(res[1])))
+            sources.append(Source(path, total / fps, os.path.basename(path), 0.0, int(res[0]), int(res[1]),
+                                  _start_tc(mpi, fps)))
         dur, s_in = it.GetDuration(), _src_start(it)
         marked = any((m.get("color") or "").lower() == color for m in (it.GetMarkers() or {}).values())
         ramp = mode == "all" or (mode == "nth" and n % every == every - 1) or (mode == "marked" and marked)
