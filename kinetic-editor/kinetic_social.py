@@ -121,12 +121,18 @@ def crop_center(weights, frac):
     return (at + k / 2.0) / n
 
 
+PAN_CAL = 1.053  # timeline px per Pan unit / fill zoom, measured in Resolve 21 with scaleToCrop timelines
+
+
 def pan_for(center, src_w, src_h, tl_w, tl_h):
-    """Resolve Pan (timeline pixels) that puts source x=`center` (0..1) in the middle of a fill-cropped frame."""
-    s = max(tl_w / float(src_w), tl_h / float(src_h))
-    sw = src_w * s
+    """Resolve Pan that puts source x=`center` (0..1) in the middle of a fill-cropped frame. Pan is in
+    scale-to-fit pixels, so one unit moves the filled image by (fill / fit zoom) * PAN_CAL timeline px."""
+    fill = max(tl_w / float(src_w), tl_h / float(src_h))
+    fit = min(tl_w / float(src_w), tl_h / float(src_h))
+    sw = src_w * fill
     slack = max(0.0, (sw - tl_w) / 2.0)
-    return round(max(-slack, min(slack, (0.5 - center) * sw)), 1)
+    px = max(-slack, min(slack, (0.5 - center) * sw))
+    return round(px / (fill / fit * PAN_CAL), 1)
 
 
 def hook_windows(env, rate, length, n=3, min_gap=0.0):
@@ -434,11 +440,18 @@ def _tl_size(tl):
 
 
 def _marker(tl, frame_abs, color, name, note="", dur=1):
-    try:
-        return bool(tl.AddMarker(int(frame_abs - tl.GetStartFrame()), color, name[:60], note, max(1, int(dur)),
-                                 "kinetic_social"))
-    except Exception:
-        return False
+    """Adds a marker, nudging a few frames later when one already sits on that frame."""
+    rel = int(frame_abs - tl.GetStartFrame())
+    taken = set(int(f) for f in (tl.GetMarkers() or {}))
+    for off in range(6):
+        if rel + off in taken:
+            continue
+        try:
+            if tl.AddMarker(rel + off, color, name[:60], note, max(1, int(dur) - off), "kinetic_social"):
+                return True
+        except Exception:
+            return False
+    return False
 
 
 def _markers(tl):
@@ -496,15 +509,51 @@ def _import(pool, paths, bin_path=None):
         prev = pool.GetCurrentFolder()
         if bin_path:
             pool.SetCurrentFolder(_bin(pool, bin_path))
-        for c in pool.ImportMedia(missing) or []:
-            have[os.path.abspath(c.GetClipProperty("File Path") or "")] = c
+        stills = [p for p in missing if os.path.splitext(p)[1].lower() in IMAGE_EXT]
+        others = [p for p in missing if p not in stills]
+        # one call per still: a batch of numbered images comes in as a single image-sequence clip
+        for batch in ([others] if others else []) + [[p] for p in stills]:
+            for c in pool.ImportMedia(batch) or []:
+                have[os.path.abspath(c.GetClipProperty("File Path") or "")] = c
         if bin_path and prev:
             pool.SetCurrentFolder(prev)
     return [have[os.path.abspath(p)] for p in paths if os.path.abspath(p) in have]
 
 
+_END_EXCLUSIVE = None
+
+
+def _end_exclusive(pool, infos):
+    """True when this Resolve treats AppendToTimeline's endFrame as exclusive (Resolve 21 does: 0..99 gives
+    99 frames). Checked once on a throwaway timeline with a real video clip."""
+    global _END_EXCLUSIVE
+    if _END_EXCLUSIVE is not None:
+        return _END_EXCLUSIVE
+    mpi = next((i["mediaPoolItem"] for i in infos if "endFrame" in i and i.get("mediaType", 1) == 1
+                and (kt._frames_of(i["mediaPoolItem"]) or 0) > 10), None)
+    if mpi is None:
+        return True
+    project = kt._project()
+    cur = project.GetCurrentTimeline()
+    probe = pool.CreateEmptyTimeline(kt._unique(project, "zz ks endframe probe"))
+    try:
+        project.SetCurrentTimeline(probe)
+        pool.AppendToTimeline([{"mediaPoolItem": mpi, "startFrame": 0, "endFrame": 4, "mediaType": 1}])
+        got = [i.GetDuration() for i in probe.GetItemListInTrack("video", 1) or []]
+        if got and got[0] in (4, 5):
+            _END_EXCLUSIVE = got[0] == 4
+    finally:
+        pool.DeleteTimelines([probe])
+        if cur:
+            project.SetCurrentTimeline(cur)
+    return True if _END_EXCLUSIVE is None else _END_EXCLUSIVE
+
+
 def _append(pool, tl, infos):
-    """AppendToTimeline with a per-clip retry (Resolve sometimes drops clips from a big batch)."""
+    """AppendToTimeline with a per-clip retry (Resolve sometimes drops clips from a big batch).
+    endFrame in `infos` is inclusive; it is padded when Resolve treats it as exclusive."""
+    if infos and _end_exclusive(pool, infos):
+        infos = [dict(i, endFrame=i["endFrame"] + 1) if "endFrame" in i else i for i in infos]
     placed = []
     for res in pool.AppendToTimeline(infos) or []:
         if res:
@@ -578,6 +627,55 @@ def _rebuild_range(project, tl, a, b, name):
                     except Exception:
                         pass
     return new, len(placed), len(infos), skipped
+
+
+def _cut_range(project, tl, a, b, name):
+    """Duplicate of `tl` keeping everything (effects, titles, adjustment clips) that touches [a, b)
+    (absolute frames), with In/Out set to the range. Returns (timeline, clips kept)."""
+    new = tl.DuplicateTimeline(kt._unique(project, name))
+    if not new:
+        raise RuntimeError("Could not duplicate the timeline for %s" % name)
+    gone, kept = [], 0
+    for kind in ("video", "audio", "subtitle"):
+        for t in range(1, (new.GetTrackCount(kind) or 0) + 1):
+            for it in new.GetItemListInTrack(kind, t) or []:
+                if it.GetEnd() <= a or it.GetStart() >= b:
+                    gone.append(it)
+                else:
+                    kept += 1
+    if gone:
+        new.DeleteClips(gone, False)
+    t0 = new.GetStartFrame()
+    ra, rb = int(a - t0), int(b - t0)
+    new.SetMarkInOut(ra, rb - 1)
+    # In/Out set by a script isn't always saved with the project, so also keep the range in a marker
+    old = (new.GetMarkers() or {}).get(ra) or {}
+    if old:
+        new.DeleteMarkerAtFrame(ra)
+    new.AddMarker(ra, old.get("color") or "Sand", old.get("name") or "RENDER RANGE",
+                  "Render range %d-%d (wf_queue uses it)" % (ra, rb), max(1, rb - ra), "ks_range %d %d" % (ra, rb))
+    return new, kept
+
+
+def _render_range(tl):
+    """(first, last) absolute frames to render: In/Out if set, else a ks_range marker, else None."""
+    t0 = tl.GetStartFrame()
+    io = (tl.GetMarkInOut() or {}).get("video") or {}
+    if "in" in io and "out" in io:
+        return t0 + int(io["in"]), t0 + int(io["out"])
+    for m in (tl.GetMarkers() or {}).values():
+        cd = (m.get("customData") or "").split()
+        if len(cd) == 3 and cd[0] == "ks_range":
+            return t0 + int(cd[1]), t0 + int(cd[2]) - 1
+    return None
+
+
+def _build_part(project, tl, a, b, name, v):
+    if (v.get("keep") or "all").strip().lower().startswith("m"):
+        new, got, want, _ = _rebuild_range(project, tl, a, b, name)
+        return "%s (%d/%d clips)" % (new.GetName(), got, want)
+    new, kept = _cut_range(project, tl, a, b, name)
+    return "%s (%d clips, In/Out set)" % (new.GetName(), kept)
 
 
 def _timeline_env(tl, rate=10):
@@ -677,6 +775,30 @@ def _hub_sfx():
 
 # ---------------------------------------------------------------- Thumbnail
 
+def _contact_sheet(files, dst, cols=4, w=480, h=270):
+    """Tile stills of any size (letterboxed) into one image. One input per still, so mixed vertical /
+    landscape frames don't reset the filter the way an image sequence does."""
+    args, chains, labels = ["ffmpeg", "-y", "-v", "error"], [], []
+    for k, f in enumerate(files):
+        args += ["-i", f]
+        chains.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,"
+                      "setsar=1[s%d]" % (k, w, h, w, h, k))
+        labels.append("[s%d]" % k)
+    n = len(files)
+    pad = (-n) % cols if n > cols else 0
+    for k in range(pad):
+        chains.append("color=black:s=%dx%d:d=1[b%d]" % (w, h, k))
+        labels.append("[b%d]" % k)
+    m = n + pad
+    if m == 1:
+        graph = chains[0].replace("[s0]", "[out]")
+    else:
+        lay = "|".join("%d_%d" % ((k % cols) * w, (k // cols) * h) for k in range(m))
+        graph = ";".join(chains) + ";%sxstack=inputs=%d:layout=%s[out]" % ("".join(labels), m, lay)
+    rc, _, _ = _ff(args + ["-filter_complex", graph, "-map", "[out]", "-frames:v", "1", dst])
+    return rc == 0 and os.path.isfile(dst)
+
+
 def th_find(v):
     project, tl = kt._need_tl()
     fps = kt._fps(tl)
@@ -710,12 +832,11 @@ def th_find(v):
             saved += 1
             if _yes(v, "markers"):
                 _marker(tl, frame, "Purple", "THUMB %d" % (n + 1), "score %.2f - %s @ %.2fs" % (s, os.path.basename(path), t))
-    rows = (saved + 3) // 4
     sheet = os.path.join(out, "contact_sheet.jpg")
+    if os.path.isfile(sheet):
+        os.remove(sheet)
     if saved:
-        _ff(["ffmpeg", "-y", "-v", "error", "-framerate", "1", "-i", os.path.join(out, "thumb_%02d.png"),
-             "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2,tile=4x%d" % rows,
-             "-frames:v", "1", sheet])
+        _contact_sheet([os.path.join(out, "thumb_%02d.png" % (n + 1)) for n in range(saved)], sheet)
     _remember("th_build", "stills", out)
     return "Saved %d best frames (from %d samples) to %s%s" % (saved, len(cands), out,
                                                               " + contact_sheet.jpg" if os.path.isfile(sheet) else "")
@@ -772,11 +893,11 @@ def th_build(v):
             continue
         project.SetCurrentTimeline(tl)
         _set_format(tl, w, h)
-        fps = kt._fps(tl)
-        hold = int(round(2 * fps))
-        base = tl.GetStartFrame()
-        placed = _append(pool, tl, [{"mediaPoolItem": c, "startFrame": 0, "endFrame": hold - 1, "trackIndex": 1,
-                                     "recordFrame": base + k * hold} for k, c in enumerate(clips)])
+        # stills ignore start/end frames and overwrite each other with recordFrame, so append them one by
+        # one at their default length
+        for c in clips:
+            pool.AppendToTimeline([{"mediaPoolItem": c}])
+        placed = tl.GetItemListInTrack("video", 1) or []
         titled = 0
         if v.get("title"):
             for it in placed:
@@ -799,7 +920,8 @@ def th_export(v):
     for k, it in enumerate(kt._video_items(tl, 1)):
         frame = it.GetStart() + max(0, it.GetDuration() // 2)
         tl.SetCurrentTimecode(kt._tc(tl, frame, fps))
-        if project.ExportCurrentFrameAsStill(os.path.join(out, "%s_%02d%s" % (_safe(tl.GetName()), k + 1, ext))):
+        dst = os.path.join(out, "%s_%02d%s" % (_safe(tl.GetName()), k + 1, ext))
+        if project.ExportCurrentFrameAsStill(dst) or (time.sleep(0.8) or project.ExportCurrentFrameAsStill(dst)):
             n += 1
     return "Exported %d stills to %s" % (n, out)
 
@@ -865,8 +987,7 @@ def sf_hooks(v):
         fb = tl.GetStartFrame() + int(round(b2 * fps))
         _marker(tl, fa, "Fuchsia", "HOOK %d" % (n + 1), "score %.2f, %.1fs" % (sc, b2 - a2), fb - fa)
         if _yes(v, "build", "no"):
-            new, got, want, skip = _rebuild_range(project, tl, fa, fb, "%s HOOK %d" % (tl.GetName(), n + 1))
-            built.append("%s (%d/%d clips)" % (new.GetName(), got, want))
+            built.append(_build_part(project, tl, fa, fb, "%s HOOK %d" % (tl.GetName(), n + 1), v))
     project.SetCurrentTimeline(tl)
     return "Marked %d hooks (%s)%s" % (len(wins), ", ".join("%.1f-%.1fs" % (a, b) for a, b, _ in wins),
                                       ("; built " + ", ".join(built)) if built else "")
@@ -884,14 +1005,21 @@ def sf_split(v):
         fa, fb = t0 + int(round(a * fps)), t0 + int(round(b * fps))
         _marker(tl, fa, "Sky", "PART %d" % (n + 1), "%.1f-%.1fs" % (a, b), fb - fa)
         if _yes(v, "build"):
-            new, got, want, _ = _rebuild_range(project, tl, fa, fb, "%s PART %d" % (tl.GetName(), n + 1))
-            built.append("%s (%d/%d)" % (new.GetName(), got, want))
+            built.append(_build_part(project, tl, fa, fb, "%s PART %d" % (tl.GetName(), n + 1), v))
     project.SetCurrentTimeline(tl)
     return "%d parts: %s%s" % (len(parts), ", ".join("%.0f-%.0fs" % p for p in parts),
                                ("; built " + ", ".join(built)) if built else "")
 
 
 SAFE_TRACK = "SAFE ZONE - disable before render"
+
+
+def _rate(fps):
+    """ffmpeg rate string, exact for the NTSC rates."""
+    for nominal in (24, 30, 48, 60, 120):
+        if abs(fps - nominal * 1000 / 1001.0) < 0.01:
+            return "%d000/1001" % nominal
+    return ("%.3f" % fps).rstrip("0").rstrip(".")
 
 
 def sf_safe(v):
@@ -916,23 +1044,31 @@ def sf_safe(v):
     png = os.path.join(d, "safe_%s_%dx%d.png" % (plat, w, h))
     with open(png, "wb") as f:
         f.write(png_bytes(w, h, safe_zone_rows(w, h, zone)))
+    fps = kt._fps(tl)
+    loop = int(round(60 * fps))
+    mov = os.path.join(d, "safe_%s_%dx%d_%s.mov" % (plat, w, h, ("%.3f" % fps).replace(".", "_")))
+    if not os.path.isfile(mov):
+        # a still can't be trimmed (Resolve gives it the default still length), so loop the guide into a
+        # 60 s Animation movie with alpha and lay it end to end with exact source ranges
+        rc, _, err = _ff(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate", _rate(fps), "-i", png,
+                          "-frames:v", str(loop), "-c:v", "qtrle", "-pix_fmt", "argb", mov])
+        if rc != 0:
+            raise RuntimeError("ffmpeg could not build the guide: %s" % err[-300:])
     pool = project.GetMediaPool()
-    clip = (_import(pool, [png], "Kinetic Guides") or [None])[0]
+    clip = (_import(pool, [mov], "Kinetic Guides") or [None])[0]
     if not clip:
-        raise RuntimeError("Could not import %s" % png)
+        raise RuntimeError("Could not import %s" % mov)
+    loop = min(loop, kt._frames_of(clip) or loop)
     tl.AddTrack("video")
     idx = tl.GetTrackCount("video")
     tl.SetTrackName("video", idx, SAFE_TRACK)
     start, end = tl.GetStartFrame(), tl.GetEndFrame()
-    pos = start
-    for _ in range(500):  # stills may be capped at their default length: keep appending until covered
-        got = pool.AppendToTimeline([{"mediaPoolItem": clip, "startFrame": 0, "endFrame": end - pos - 1,
-                                      "trackIndex": idx, "recordFrame": pos}]) or []
-        if not got or not got[0]:
-            break
-        pos = got[0].GetEnd()
-        if pos >= end:
-            break
+    infos, pos = [], start
+    while pos < end:
+        n = min(loop, end - pos)
+        infos.append({"mediaPoolItem": clip, "startFrame": 0, "endFrame": n - 1, "trackIndex": idx, "recordFrame": pos})
+        pos += n
+    _append(pool, tl, infos)
     return "Added %s guide on V%d '%s' (yellow box = safe area). Disable or remove it before rendering." % (
         plat, idx, SAFE_TRACK)
 
@@ -1002,7 +1138,7 @@ def ly_build(v):
                 rng.shuffle(deck)
             c = deck.pop()
             cf = _cfps(c, fps)
-            need = kt._src_len(e - s, fps, cf, True)
+            need = kt._src_len(e - s, fps, cf, False)
             total = kt._frames_of(c)
             need = min(need, total)
             st = rng.randrange(0, max(1, total - need))
@@ -1012,53 +1148,74 @@ def ly_build(v):
         kt._close_gaps(tl, pool, segs)
     s_clip = (_import(pool, [song], "Audio/Music") or [None])[0]
     if s_clip:
-        pool.AppendToTimeline([{"mediaPoolItem": s_clip, "startFrame": 0, "endFrame": end - 1, "mediaType": 2,
-                                "trackIndex": 1, "recordFrame": base}])
+        _append(pool, tl, [{"mediaPoolItem": s_clip, "startFrame": 0, "endFrame": end - 1, "mediaType": 2,
+                            "trackIndex": 1, "recordFrame": base}])
     out = _outdir(v, "lyrics")
     srt_path = os.path.join(out, "%s_%s.srt" % (_safe(name), style.replace(" ", "_")))
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write(ds.srt(cues, 0.0, dur, fps))
     mode = (v.get("titles") or "text+").lower()
     made = 0
-    for ca, cb, text in cues:
-        fr = int(round(ca * fps))
-        if fr >= end:
-            continue
-        if mode.startswith("mark"):
-            made += _marker(tl, base + fr, "Cyan", text, text, int(round((cb - ca) * fps)))
-            continue
-        if mode.startswith("text"):
-            made += _lyric_title(tl, base + fr, fps, text, v, style)
+    if mode.startswith("mark"):
+        for ca, cb, text in cues:
+            fr = int(round(ca * fps))
+            if fr < end:
+                made += _marker(tl, base + fr, "Cyan", text, text, int(round((cb - ca) * fps)))
+    elif mode.startswith("text"):
+        made = _lyric_titles(project, pool, tl, cues, fps, end, w, h, v, style)
     note = ("Import %s with File > Import > Subtitle for exact timing." % srt_path) if not mode.startswith("sub") else \
         ("Subtitles: File > Import > Subtitle > %s, then drag it onto the timeline." % srt_path)
     return "Built '%s' (%s, %d background cuts, %d %s). %s" % (
         tl.GetName(), style, len(segs), made, "titles" if mode.startswith("text") else "markers", note)
 
 
-def _lyric_title(tl, frame, fps, text, v, style):
-    """Text+ title at `frame` (inserted at the playhead, so each one ends where the next begins)."""
-    try:
-        tl.SetCurrentTimecode(kt._tc(tl, frame, fps))
-        it = tl.InsertFusionTitleIntoTimeline("Text+")
-        comp = it.GetFusionCompByIndex(1) if it else None
-        tool = comp.FindTool("Template") if comp else None
-        if not tool:
-            return 0
-        r, g, b = hex_rgb(v.get("color") or "FFFFFF")
-        y = 0.15 if style.startswith("lower") else {"top": 0.8, "center": 0.5, "bottom": 0.2}.get(
-            (v.get("pos") or "center").lower(), 0.5)
-        size = _num(v, "size", 0.09 if not style.startswith("word") else 0.16)
-        for key, val in (("StyledText", text.upper() if style.startswith("word") else text),
-                         ("Font", v.get("font") or "Arial"), ("Style", "Bold"), ("Size", size),
-                         ("Center", {1: 0.5, 2: y}), ("Red1", r), ("Green1", g), ("Blue1", b)):
-            try:
-                tool.SetInput(key, val)
-            except Exception:
-                pass
-        return 1
-    except Exception as e:
-        print("lyric title failed: %s" % e)
+def _clear_clip(project, fps, w, h, frames):
+    """Transparent qtrle clip used as a carrier for lyric Text+ comps (trimmable, unlike a still)."""
+    out = os.path.join(_outdir({}, "guides"), "clear_%dx%d_%s_%d.mov" % (w, h, _safe(_rate(fps)), frames))
+    if not os.path.isfile(out):
+        rc, _, err = _ff(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                          "color=c=0x00000000:s=%dx%d:r=%s,format=argb" % (w, h, _rate(fps)),
+                          "-frames:v", str(frames), "-c:v", "qtrle", "-pix_fmt", "argb", out])
+        if rc != 0 or not os.path.isfile(out):
+            raise RuntimeError("ffmpeg could not build the title carrier: %s" % err[-300:])
+    return out
+
+
+def _lyric_titles(project, pool, tl, cues, fps, end, w, h, v, style):
+    """One Text+ per cue on V2, each exactly as long as its cue. Titles are laid as transparent clips with a
+    Fusion comp because InsertFusionTitleIntoTimeline ripples (splits and pushes) the song."""
+    spans = []
+    for ca, cb, text in cues:
+        a, b = int(round(ca * fps)), min(end, int(round(cb * fps)))
+        if b - a >= 2:
+            spans.append((a, b, text))
+    if not spans:
         return 0
+    longest = max(b - a for a, b, _ in spans)
+    clip = (_import(pool, [_clear_clip(project, fps, w, h, max(longest, int(fps * 10)))], "Kinetic Guides") or [None])[0]
+    if not clip:
+        return 0
+    while (tl.GetTrackCount("video") or 0) < 2:
+        if not tl.AddTrack("video"):
+            break
+    tl.SetTrackName("video", 2, "Lyrics")
+    base = tl.GetStartFrame()
+    _append(pool, tl, [{"mediaPoolItem": clip, "startFrame": 0, "endFrame": b - a - 1, "mediaType": 1,
+                        "trackIndex": 2, "recordFrame": base + a} for a, b, _ in spans])
+    items = {i.GetStart() - base: i for i in tl.GetItemListInTrack("video", 2) or []}
+    word = style.startswith("word")
+    size = _num(v, "size", 0.16 if word else 0.09)
+    pos = "bottom" if style.startswith("lower") else (v.get("pos") or "center")
+    made = 0
+    for a, b, text in spans:
+        it = items.get(a)
+        try:
+            if it and _title_comp(it, text.upper() if word else text, "", v.get("font") or "Arial", size,
+                                  v.get("color") or "FFFFFF", pos):
+                made += 1
+        except Exception as e:
+            print("lyric title failed: %s" % e)
+    return made
 
 
 # ---------------------------------------------------------------- Sound bed
@@ -1167,8 +1324,8 @@ def co_match(v):
     fps = kt._fps(tl)
     tl = _maybe_dup(project, tl, v, "matched")
     items = _scope_items(tl, v.get("scope"))
-    ref_item = tl.GetCurrentVideoItem() if (v.get("ref") or "current").lower().startswith("c") else None
-    ref_item = ref_item if ref_item and ref_item.GetMediaPoolItem() else (items[0] if items else None)
+    ref_item = _clip_under_playhead(tl, fps) if (v.get("ref") or "current").lower().startswith("c") else None
+    ref_item = ref_item or (items[0] if items else None)
     if not ref_item:
         raise RuntimeError("No clips to match")
 
@@ -1209,9 +1366,30 @@ def co_drx(v):
     return "Applied %s to %d clips in '%s'" % (os.path.basename(path), n, tl.GetName())
 
 
+def _playhead(tl, fps):
+    """Playhead as an absolute frame (inverse of kt._tc)."""
+    try:
+        h, m, sec, f = [int(x) for x in tl.GetCurrentTimecode().replace(";", ":").split(":")]
+    except (AttributeError, ValueError):
+        return None
+    return ((h * 60 + m) * 60 + sec) * int(round(fps)) + f
+
+
+def _clip_under_playhead(tl, fps):
+    """The footage clip under the playhead on the lowest track; GetCurrentVideoItem returns the top item,
+    which is often an adjustment clip or title with no grade of its own."""
+    at = _playhead(tl, fps)
+    if at is not None:
+        for it in _scope_items(tl, "all"):
+            if it.GetStart() <= at < it.GetEnd():
+                return it
+    cur = tl.GetCurrentVideoItem()
+    return cur if cur and cur.GetMediaPoolItem() else None
+
+
 def co_copy(v):
     project, tl = kt._need_tl()
-    src = tl.GetCurrentVideoItem()
+    src = _clip_under_playhead(tl, kt._fps(tl))
     if not src:
         raise RuntimeError("Park the playhead on the clip whose grade you want to copy")
     targets = [i for i in _scope_items(tl, v.get("scope")) if i.GetUniqueId() != src.GetUniqueId()]
@@ -1248,8 +1426,12 @@ def wf_formats(v):
         if asp not in FORMATS:
             continue
         w, h = FORMATS[asp]
+        if (w, h) == _tl_size(tl):
+            continue
+        project.SetCurrentTimeline(tl)
         dup = tl.DuplicateTimeline(kt._unique(project, "%s %s" % (tl.GetName(), asp.replace(":", "x"))))
         if dup:
+            project.SetCurrentTimeline(dup)
             _set_format(dup, w, h, v.get("fit") or "scaleToCrop")
             made.append(dup.GetName())
     project.SetCurrentTimeline(tl)
@@ -1279,20 +1461,27 @@ def wf_queue(v):
     tls = [project.GetTimelineByIndex(i) for i in range(1, (project.GetTimelineCount() or 0) + 1)]
     tls = [t for t in tls if match_any(t.GetName(), pat)] if pat else [project.GetCurrentTimeline()]
     out = _outdir(v, "renders")
-    jobs = []
+    jobs, ranged = [], 0
     for t in [t for t in tls if t]:
         project.SetCurrentTimeline(t)
         if not project.LoadRenderPreset(preset):
             raise RuntimeError("No render preset '%s' - run 'Save render presets' first" % preset)
         w, h = _tl_size(t)
-        project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": out, "CustomName": _safe(t.GetName()),
-                                   "FormatWidth": w, "FormatHeight": h})
+        rs = {"TargetDir": out, "CustomName": _safe(t.GetName()), "FormatWidth": w, "FormatHeight": h}
+        rng = _render_range(t)  # hook / part timelines carry their range
+        if rng:
+            rs.update({"SelectAllFrames": False, "MarkIn": rng[0], "MarkOut": rng[1]})
+            ranged += 1
+        else:
+            rs["SelectAllFrames"] = True
+        project.SetRenderSettings(rs)
         j = project.AddRenderJob()
         if j:
             jobs.append(j)
     if jobs and _yes(v, "start", "no"):
         project.StartRendering(jobs)
-    return "Queued %d render job(s) with '%s' -> %s" % (len(jobs), preset, out)
+    return "Queued %d render job(s) with '%s'%s -> %s" % (
+        len(jobs), preset, (" (%d using their part / hook range)" % ranged) if ranged else "", out)
 
 
 def wf_backup(v):
@@ -1472,10 +1661,12 @@ TABS = [
         ("sf_reframe", "Reframe to vertical", "Duplicates the timeline at 9:16 (or 4:5 / 1:1). smart = Resolve Smart Reframe, subject = pan to the busiest area, center = plain crop.",
          [("aspect", "Aspect: 9:16 / 4:5 / 1:1", "9:16"), ("method", "Method: smart / subject / center", "smart")], sf_reframe),
         ("sf_hooks", "Find hooks", "Marks the loudest / busiest moments (with a jump at the start) as HOOK markers; optionally builds a timeline per hook.",
-         [("length", "Hook length (sec)", "15"), ("count", "How many", "3"), ("build", "Build timelines (yes/no)", "no")], sf_hooks),
+         [("length", "Hook length (sec)", "15"), ("count", "How many", "3"), ("build", "Build timelines (yes/no)", "no"),
+          ("keep", "Build keeps: all (effects, titles; In/Out set) / media (clean clips only)", "all")], sf_hooks),
         ("sf_split", "Split into parts", "Cuts a long timeline into parts (Shorts/TikTok limits), ending on a cut when one is close.",
          [("length", "Max part length (sec)", "60"), ("snap", "End on a cut (yes/no)", "yes"),
-          ("tol", "Look back for a cut (sec)", "3"), ("build", "Build timelines (yes/no)", "yes")], sf_split),
+          ("tol", "Look back for a cut (sec)", "3"), ("build", "Build timelines (yes/no)", "yes"),
+          ("keep", "Build keeps: all (effects, titles; In/Out set) / media (clean clips only)", "all")], sf_split),
         ("sf_safe", "Safe-zone guide", "Adds a red/yellow overlay showing where the app UI covers the video, on its own top track.",
          [("platform", "Platform: tiktok / reels / shorts", "tiktok"), ("action", "add / remove", "add")], sf_safe),
         ("sf_captions", "Auto captions", "Resolve Studio speech-to-text onto a subtitle track, short lines for vertical video.",

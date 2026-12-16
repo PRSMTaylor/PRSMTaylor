@@ -244,6 +244,27 @@ class DropSetTests(unittest.TestCase):
 
 
 class SocialSuiteTest(unittest.TestCase):
+    def test_render_range_prefers_in_out_then_range_marker(self):
+        import kinetic_social as ks
+
+        class TL:
+            def __init__(self, io, markers):
+                self.io, self.m = io, markers
+
+            def GetStartFrame(self):
+                return 86400
+
+            def GetMarkInOut(self):
+                return {"video": self.io}
+
+            def GetMarkers(self):
+                return self.m
+
+        marker = {329: {"customData": "ks_range 329 686"}, 0: {"customData": "kinetic_social"}}
+        self.assertEqual(ks._render_range(TL({"in": 10, "out": 20}, marker)), (86410, 86420))
+        self.assertEqual(ks._render_range(TL({}, marker)), (86729, 87085))
+        self.assertIsNone(ks._render_range(TL({}, {0: {"customData": ""}})))
+
     def test_split_snaps_to_cuts_and_drops_short_tail(self):
         import kinetic_social as ks
         parts = ks.split_windows(130.0, 60.0, cuts=[58.0, 119.5])
