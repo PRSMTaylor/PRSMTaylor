@@ -13,6 +13,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import resolve_compat  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(os.path.expanduser("~"), ".kinetic_tools.json")
 NOWIN = 0x08000000 if os.name == "nt" else 0
@@ -124,6 +127,11 @@ def _fps(tl):
         return 24.0
 
 
+def _place(pool, infos):
+    """AppendToTimeline with inclusive endFrames on any Resolve version."""
+    return resolve_compat.append(_project(), pool, infos)
+
+
 def _unique(project, base):
     names = set()
     for i in range(1, (project.GetTimelineCount() or 0) + 1):
@@ -225,7 +233,7 @@ def tool_silence(v):
         raise RuntimeError("Nothing to keep (or ffmpeg is not on PATH)")
     new = pool.CreateEmptyTimeline(_unique(project, tl.GetName() + " no silence"))
     project.SetCurrentTimeline(new)
-    if not pool.AppendToTimeline(segs):
+    if not _place(pool, segs):
         raise RuntimeError("Could not append the trimmed clips")
     return "Built '%s' from %d speech segments (original untouched)" % (new.GetName(), len(segs))
 
@@ -296,14 +304,14 @@ def tool_shuffle(v):
     shift = new.GetStartFrame() - tl.GetStartFrame()
     for sg in segs:
         sg["recordFrame"] += shift
-    placed = pool.AppendToTimeline(segs)
+    placed = _place(pool, segs)
     got = new.GetItemListInTrack("video", 1) or []
     if len(got) < len(segs):  # retry the clips Resolve skipped, one by one
         have = {g.GetStart() for g in got}
         for sg in segs:
             if sg["recordFrame"] not in have:
                 try:
-                    pool.AppendToTimeline([sg])
+                    _place(pool, [sg])
                 except Exception:
                     pass
         got = new.GetItemListInTrack("video", 1) or []
@@ -370,14 +378,14 @@ def tool_fillgaps(v):
     shift = new.GetStartFrame() - tl.GetStartFrame()
     for sg in segs:
         sg["recordFrame"] += shift
-    pool.AppendToTimeline(segs)
+    _place(pool, segs)
     got = new.GetItemListInTrack("video", 1) or []
     if len(got) < len(segs):
         have = {g.GetStart() for g in got}
         for sg in segs:
             if sg["recordFrame"] not in have:
                 try:
-                    pool.AppendToTimeline([sg])
+                    _place(pool, [sg])
                 except Exception:
                     pass
         got = new.GetItemListInTrack("video", 1) or []
@@ -493,7 +501,7 @@ def _close_gaps(tl, pool, segs):
         sg = next((s for s in segs if s["recordFrame"] == a.GetStart()), None)
         if sg:
             try:
-                pool.AppendToTimeline([dict(sg, endFrame=sg["endFrame"] + gap + 2)])
+                _place(pool, [dict(sg, endFrame=sg["endFrame"] + gap + 2)])
                 fixed += 1
             except Exception:
                 pass
@@ -613,17 +621,17 @@ def _dropset_one(v):
     songs = pool.ImportMedia([song]) or []
     if songs:
         s_in = int(round(t0 * fps))
-        pool.AppendToTimeline([{"mediaPoolItem": songs[0], "startFrame": s_in, "endFrame": s_in + end - 1,
+        _place(pool, [{"mediaPoolItem": songs[0], "startFrame": s_in, "endFrame": s_in + end - 1,
                                 "mediaType": 2, "trackIndex": 1, "recordFrame": base}])
     print("DJ Drop: placing %d clips" % len(segs))
-    pool.AppendToTimeline(segs)
+    _place(pool, segs)
     got = new.GetItemListInTrack("video", 1) or []
     if len(got) < len(segs):
         have = {g.GetStart() for g in got}
         for sg in segs:
             if sg["recordFrame"] not in have:
                 try:
-                    pool.AppendToTimeline([sg])
+                    _place(pool, [sg])
                 except Exception:
                     pass
         got = new.GetItemListInTrack("video", 1) or []

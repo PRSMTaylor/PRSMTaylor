@@ -243,7 +243,97 @@ class DropSetTests(unittest.TestCase):
         self.assertEqual(drop_fr, 288)
 
 
+class ResolveCompatTest(unittest.TestCase):
+    def test_probe_pads_end_frames_when_resolve_is_exclusive(self):
+        import resolve_compat as rc
+
+        class Item:
+            def __init__(self, n):
+                self.n = n
+
+            def GetDuration(self):
+                return self.n
+
+        class Clip:
+            def GetClipProperty(self, k):
+                return {"Type": "Video + Audio", "Frames": "500"}[k]
+
+        class TL:
+            def __init__(self, name):
+                self.name, self.items = name, []
+
+            def GetName(self):
+                return self.name
+
+            def GetItemListInTrack(self, kind, idx):
+                return self.items
+
+        class Pool:
+            def __init__(self):
+                self.cur, self.sent = None, []
+
+            def CreateEmptyTimeline(self, name):
+                return TL(name)
+
+            def AppendToTimeline(self, infos):
+                self.sent.append(infos)
+                for i in infos:  # Resolve 21: endFrame is exclusive
+                    self.cur.items.append(Item(i["endFrame"] - i["startFrame"]))
+                return infos
+
+            def DeleteTimelines(self, tls):
+                return True
+
+        pool = Pool()
+
+        class Project:
+            def GetCurrentTimeline(self):
+                return pool.cur
+
+            def SetCurrentTimeline(self, tl):
+                pool.cur = tl
+
+            def GetTimelineCount(self):
+                return 0
+
+        pool.cur = TL("main")
+        rc._EXCLUSIVE = None
+        try:
+            infos = [{"mediaPoolItem": Clip(), "startFrame": 10, "endFrame": 19, "mediaType": 1}]
+            rc.append(Project(), pool, infos)
+            self.assertTrue(rc._EXCLUSIVE)
+            self.assertEqual(pool.sent[-1][0]["endFrame"], 20)
+            self.assertEqual(infos[0]["endFrame"], 19)
+            self.assertEqual(pool.cur.GetName(), "main")
+        finally:
+            rc._EXCLUSIVE = None
+
+
 class SocialSuiteTest(unittest.TestCase):
+    def test_chapters_follow_youtube_rules(self):
+        import kinetic_social as ks
+        env = [0.1] * 300 + [1.0] * 300 + [0.4] * 300
+        pts = ks.section_points(env, 10)
+        self.assertEqual(len(pts), 2)
+        self.assertTrue(all(abs(p - t) <= 1 for p, t in zip(pts, (30, 60))))
+        chs = ks.chapter_list([(3.0, "Too soon"), (30.0, "Drop"), (60.0, ""), (85.0, "Too late")], 90.0)
+        self.assertEqual(chs, [(0.0, "Intro"), (30.0, "Drop"), (60.0, "Part 3")])
+        self.assertEqual(ks.chapter_text(chs, 90.0).splitlines()[1], "0:30 Drop")
+        self.assertEqual(ks.chapter_stamp(3725, True), "1:02:05")
+        marks = {0: {"name": "Intro", "color": "Blue"}, 240: {"name": "beat", "color": "Blue"},
+                 480: {"name": "DROP", "color": "Red", "customData": "kinetic"},
+                 720: {"name": "THUMB 1", "color": "Purple", "customData": "kinetic_social"}}
+        self.assertEqual(ks.chapter_points(marks, 24), [(0.0, "Intro"), (20.0, "DROP")])
+        marks[960] = {"name": "Outro", "color": ks.CHAPTER_COLOR}
+        self.assertEqual(ks.chapter_points(marks, 24), [(40.0, "Outro")])
+
+    def test_publish_shares_files_and_warns_on_limits(self):
+        import kinetic_social as ks
+        groups, warn = ks.publish_jobs(["youtube", "tiktok", "reels", "shorts", "x"], duration=200)
+        self.assertIn(("9:16", "H264", ["tiktok", "reels", "shorts"]), groups)
+        self.assertIn(("16:9", "H264", ["youtube", "x"]), groups)
+        self.assertEqual(len(warn), 3)
+
     def test_render_range_prefers_in_out_then_range_marker(self):
         import kinetic_social as ks
 

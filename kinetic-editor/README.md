@@ -87,11 +87,15 @@ The engine is plain Python (stdlib) and works on macOS. On the Mac: install Pyth
 |---|---|
 | Thumbnail | **Find best frames**: scores V1 for sharp, colourful, well-exposed frames, then saves PNGs and a contact sheet and adds THUMB markers. **Build thumbnail timeline**: 16:9 and/or 9:16 with a Text+ title you can edit on the Fusion page. **Export thumbnails**: one still per clip. |
 | Short form | **Reframe to vertical**: Smart Reframe, a subject pan, or a centre crop. **Find hooks**: HOOK markers plus an optional timeline per hook. **Split into parts**: ends on a cut when one is close. Hook and part timelines are copies of the original trimmed to the range, with effects, titles and adjustment clips kept. Set `keep` to `media` for a bare re-cut instead. **Safe-zone guide**: TikTok, Reels or Shorts overlay on its own track. **Auto captions**: Studio speech-to-text. |
+| Long form | **YouTube chapters**: writes the chapter list for your description (first chapter at 0:00, each at least 10 s). It uses your Cocoa markers, or any named markers. If there are none, it finds the sections in the music, starting at the DROP, and adds Cocoa markers you can rename before running it again. |
 | Lyric video | Song on A1, background clips cut on the beat, lyrics as Text+ titles on a "Lyrics" track, markers or subtitles. Styles: line, karaoke, word pop, lower third. Also writes an SRT. |
 | Sound bed | Riser into the drop, impact on it, whooshes into cuts and hits on your markers, using your hub SFX folders. Mixed to one WAV on an "SFX BED" track. |
 | Color | Apply a kinetic palette or a .cube LUT, match shots to the clip under the playhead (CDL), apply a .drx, copy the grade to all, or reset. Scope: all, before or after the drop, or a single track. |
 | Workflow | Standard bins, other-aspect timelines, "KS ..." H.264/H.265 render presets, render queue (hook and part timelines render only their own range), dated .drp backup to `~/Movies/Kinetic Backups`, and timeline cleanup (preview first). |
+| Publish | **Export for every platform**: one render per file the platforms need. TikTok, Reels and Shorts share a 9:16 file, and YouTube and X share a 16:9 file. It reuses a `<name> 9x16` style timeline if you already made one, otherwise it makes a reframed copy. It also turns off the safe-zone guide and warns when a platform's length limit is passed. |
 | Preflight | Offline media, Text+ fonts that aren't installed, V1 gaps, flash frames, disabled clips and tracks, fps and size mismatches, a safe-zone track left on, and an optional black-frame scan. Adds red markers and writes a report. |
+
+Resolve 21 places one frame fewer than older versions when a script adds a clip. `resolve_compat.py` checks this once per session and corrects every tool, so cuts butt together with no missing frames.
 
 Text is drawn with Fusion Text+ because Homebrew ffmpeg has no drawtext. The default font is Arial because Resolve on the Mac doesn't bundle Open Sans.
 

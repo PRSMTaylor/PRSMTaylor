@@ -1,0 +1,59 @@
+"""Resolve version differences shared by the kinetic tools.
+
+Every caller passes AppendToTimeline clip infos with an INCLUSIVE endFrame (startFrame..endFrame are all used).
+Resolve 21 treats endFrame as exclusive (0..99 gives 99 frames), which drops one frame per clip and leaves
+tiny holes between cuts. `append` checks the behaviour once per session and pads endFrame when needed.
+"""
+
+_EXCLUSIVE = None
+
+
+def _is_video(mpi):
+    try:
+        return "Video" in (mpi.GetClipProperty("Type") or "") and int(float(mpi.GetClipProperty("Frames") or 0)) > 10
+    except Exception:
+        return False
+
+
+def end_exclusive(project, pool, infos):
+    """True when this Resolve treats endFrame as exclusive. Probed once on a throwaway timeline."""
+    global _EXCLUSIVE
+    if _EXCLUSIVE is not None:
+        return _EXCLUSIVE
+    mpi = next((i["mediaPoolItem"] for i in infos if "endFrame" in i and i.get("mediaType", 1) == 1
+                and _is_video(i["mediaPoolItem"])), None)
+    if mpi is None or project is None:
+        return True  # Resolve 21 behaviour until a probe says otherwise
+    cur = project.GetCurrentTimeline()
+    names = {project.GetTimelineByIndex(k).GetName() for k in range(1, (project.GetTimelineCount() or 0) + 1)}
+    name, n = "zz ks endframe probe", 1
+    while name in names:
+        n += 1
+        name = "zz ks endframe probe %d" % n
+    probe = pool.CreateEmptyTimeline(name)
+    if not probe:
+        return True
+    try:
+        project.SetCurrentTimeline(probe)
+        pool.AppendToTimeline([{"mediaPoolItem": mpi, "startFrame": 0, "endFrame": 4, "mediaType": 1}])
+        got = [i.GetDuration() for i in probe.GetItemListInTrack("video", 1) or []]
+        if got and got[0] in (4, 5):
+            _EXCLUSIVE = got[0] == 4
+            print("Resolve endFrame is %s" % ("exclusive: padding every clip by 1 frame" if _EXCLUSIVE else "inclusive"))
+    finally:
+        pool.DeleteTimelines([probe])
+        if cur:
+            project.SetCurrentTimeline(cur)
+    return True if _EXCLUSIVE is None else _EXCLUSIVE
+
+
+def pad(project, pool, infos):
+    """Copies of `infos` with endFrame converted to what this Resolve expects."""
+    if infos and end_exclusive(project, pool, infos):
+        return [dict(i, endFrame=i["endFrame"] + 1) if "endFrame" in i else i for i in infos]
+    return list(infos)
+
+
+def append(project, pool, infos):
+    """pool.AppendToTimeline(infos) where each endFrame is inclusive."""
+    return pool.AppendToTimeline(pad(project, pool, infos))

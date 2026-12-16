@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kinetic_timeline import Timeline  # noqa: E402
 from kinetic_lut import FX_LUT_KINDS, lut_for  # noqa: E402
+import resolve_compat as rc  # noqa: E402
 
 MARKER_COLORS = {"impact": "Red", "hit": "Red", "riser": "Yellow", "glitch": "Purple",
                  "whoosh": "Cyan", "gear": "Green"}
@@ -162,12 +163,12 @@ def build_from_pool(project, pool, tl, name, pool_items):
     print("Media pool build: first clip %s frames=%s fps=%s range=%s-%s" % (
         first["mediaPoolItem"].GetName(), _frames(first["mediaPoolItem"]),
         first["mediaPoolItem"].GetClipProperty("FPS"), first["startFrame"], first["endFrame"]))
-    placed = pool.AppendToTimeline(infos)
+    placed = rc.append(project, pool, infos)
     if not placed:  # retry without the optional keys, then clip by clip
         slim = [{k: v for k, v in i.items() if k not in ("trackIndex", "mediaType")} for i in infos]
-        placed = pool.AppendToTimeline(slim)
+        placed = rc.append(project, pool, slim)
     if not placed:
-        placed = [x for i in slim if (x := pool.AppendToTimeline([i]))]
+        placed = [x for i in slim if (x := rc.append(project, pool, [i]))]
     got = timeline.GetItemListInTrack("video", 1) or []
     print("Media pool build: appended %s, %d clips on V1 (wanted %d)" % (
         len(placed) if placed else placed, len(got), len(infos)))
@@ -176,7 +177,7 @@ def build_from_pool(project, pool, tl, name, pool_items):
     for i in infos:
         if i["recordFrame"] not in have:
             try:
-                pool.AppendToTimeline([i])
+                rc.append(project, pool, [i])
             except Exception:
                 pass
     got = timeline.GetItemListInTrack("video", 1) or []
@@ -264,7 +265,7 @@ def restore_audio(pool, timeline, clips, start):
         info = {"mediaPoolItem": c["mpi"], "mediaType": 2, "trackIndex": c["track"] + 1,
                 "recordFrame": start + c["rec"], "startFrame": c["src_in"], "endFrame": c["src_in"] + c["dur"] - 1}
         try:
-            if pool.AppendToTimeline([info]):
+            if rc.append(None, pool, [info]):
                 n += 1
         except Exception as e:
             print("Audio restore failed:", e)
@@ -298,7 +299,7 @@ def place_effects(project, pool, timeline, tl, effects, start):
         item = None
         if fx["mpi"]:
             try:
-                res = pool.AppendToTimeline([{"mediaPoolItem": fx["mpi"], "startFrame": 0, "endFrame": length - 1,
+                res = rc.append(project, pool, [{"mediaPoolItem": fx["mpi"], "startFrame": 0, "endFrame": length - 1,
                                               "trackIndex": track, "recordFrame": rec, "mediaType": 1}])
                 item = res[0] if res else None
             except Exception:

@@ -185,7 +185,7 @@ def _envelope(path, rate=50, max_sec=None):
     cmd = [ff, "-y", "-v", "error", "-i", path] + (["-t", str(max_sec)] if max_sec else []) + [
         "-vn", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", tmp]
     try:
-        subprocess.check_call(cmd, env=env)
+        subprocess.check_call(cmd, env=env, stderr=subprocess.DEVNULL)  # clips with no audio just can't sync
         samples, sr = kinetic_audio.load_wav_mono(tmp)
     except Exception:
         return []  # no audio track

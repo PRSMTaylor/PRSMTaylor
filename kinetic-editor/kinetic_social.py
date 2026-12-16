@@ -22,6 +22,7 @@ for _p in ("/opt/homebrew/bin", "/usr/local/bin"):  # Resolve launches scripts w
     if os.path.isdir(_p) and _p not in os.environ.get("PATH", "").split(os.pathsep):
         os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
 import kinetic_tools as kt  # noqa: E402
+import resolve_compat as rc  # noqa: E402
 
 OUT = os.path.join(HERE, "out", "social_suite")
 HUB_CFG = os.path.join(os.path.expanduser("~"), ".kinetic_editor.json")
@@ -33,6 +34,12 @@ SAFE_ZONES = {"tiktok": (0.08, 0.20, 0.04, 0.12), "reels": (0.11, 0.22, 0.04, 0.
 PRESETS = {"KS YouTube 1080p": (1920, 1080, "H264"), "KS YouTube 4K": (3840, 2160, "H265"),
            "KS Vertical 1080x1920": (1080, 1920, "H264"), "KS Instagram 4x5": (1080, 1350, "H264"),
            "KS Square 1080": (1080, 1080, "H264")}
+# platform: (label, aspect, codec, longest upload in seconds or None)
+PLATFORMS = {"youtube": ("YouTube", "16:9", "H264", None), "youtube4k": ("YouTube 4K", "16:9", "H265", None),
+             "tiktok": ("TikTok", "9:16", "H264", 600), "reels": ("Reels", "9:16", "H264", 180),
+             "shorts": ("Shorts", "9:16", "H264", 180), "ig_post": ("Instagram post", "4:5", "H264", 60 * 60),
+             "square": ("Square", "1:1", "H264", None), "x": ("X", "16:9", "H264", 140)}
+CHAPTER_COLOR = "Cocoa"
 BINS = "Footage/A-Roll;Footage/B-Roll;Footage/Drone;Audio/Music;Audio/SFX;Audio/VO;Graphics;Stills;Thumbnails;Exports"
 FONT_DIRS = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
              os.path.expanduser("~/Library/Fonts"), "/usr/share/fonts", os.path.expanduser("~/.fonts"),
@@ -178,6 +185,88 @@ def snap_back(t, points, tol):
         if t - tol <= p <= t and (best is None or p > best):
             best = p
     return t if best is None else best
+
+
+def section_points(env, rate, min_len=10.0, max_n=12, win=4.0):
+    """Seconds where the music clearly changes (loudness before vs after over `win` s), at least `min_len` apart
+    and away from both ends."""
+    n, w = len(env), max(1, int(win * rate))
+    if n < 2 * w + 2:
+        return []
+    pre = [0.0]
+    for x in env:
+        pre.append(pre[-1] + x)
+    nov = [0.0] * n
+    for i in range(w, n - w):
+        nov[i] = abs((pre[i + w] - pre[i]) - (pre[i] - pre[i - w])) / w
+    mx = max(nov)
+    if mx <= 0:
+        return []
+    gap = int(min_len * rate)
+    peaks = sorted(((nov[i], i) for i in range(w, n - w)
+                    if nov[i] >= 0.25 * mx and nov[i] >= nov[i - 1] and nov[i] >= nov[i + 1]), reverse=True)
+    out = []
+    for _, i in peaks:
+        if len(out) >= max_n:
+            break
+        if gap <= i <= n - gap and all(abs(i - o) >= gap for o in out):
+            out.append(i)
+    return sorted(i / float(rate) for i in out)
+
+
+_SKIP_MARKERS = ("bar", "beat", "hit")
+_SKIP_PREFIX = ("THUMB", "HOOK", "PART", "PREFLIGHT", "RENDER RANGE")
+
+
+def chapter_points(markers, fps, color=CHAPTER_COLOR):
+    """[(sec, name)] from tl.GetMarkers(): markers of the chapter colour, else every named marker the kinetic
+    tools didn't add themselves (DROP counts)."""
+    mine = [(f, m) for f, m in markers.items() if m.get("color") == color]
+    if not mine:
+        for f, m in markers.items():
+            name = (m.get("name") or "").strip()
+            if not name or name.lower() in _SKIP_MARKERS or name.upper().startswith(_SKIP_PREFIX):
+                continue
+            if m.get("customData") and name.upper() != "DROP":
+                continue
+            mine.append((f, m))
+    return sorted((int(f) / float(fps), (m.get("name") or "").strip()) for f, m in mine)
+
+
+def chapter_list(points, total, min_len=10.0):
+    """YouTube rules: first chapter at 0:00, each at least `min_len` s long. Unnamed ones become Part N."""
+    pts = sorted((max(0.0, float(t)), (n or "").strip()) for t, n in points)
+    if not pts or pts[0][0] >= 0.5:
+        pts.insert(0, (0.0, "Intro"))
+    else:
+        pts[0] = (0.0, pts[0][1] or "Intro")
+    out = [pts[0]]
+    for t, n in pts[1:]:
+        if t - out[-1][0] >= min_len and total - t >= min_len:
+            out.append((t, n))
+    return [(t, n or "Part %d" % (k + 1)) for k, (t, n) in enumerate(out)]
+
+
+def chapter_stamp(sec, hours=False):
+    s = int(sec)
+    if hours:
+        return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+def chapter_text(chapters, total):
+    return "\n".join("%s %s" % (chapter_stamp(t, total >= 3600), n) for t, n in chapters)
+
+
+def publish_jobs(platforms, duration=None):
+    """Group platforms that need the same file: [(aspect, codec, [keys])] plus warnings for upload limits."""
+    groups, warn = {}, []
+    for k in platforms:
+        label, asp, codec, limit = PLATFORMS[k]
+        groups.setdefault((asp, codec), []).append(k)
+        if limit and duration and duration > limit:
+            warn.append("%s allows %ds, this is %ds" % (label, limit, int(duration)))
+    return [(asp, codec, ks) for (asp, codec), ks in groups.items()], warn
 
 
 def split_windows(total, length, cuts=(), tol=3.0, min_last=5.0):
@@ -439,7 +528,7 @@ def _tl_size(tl):
         return 1920, 1080
 
 
-def _marker(tl, frame_abs, color, name, note="", dur=1):
+def _marker(tl, frame_abs, color, name, note="", dur=1, data="kinetic_social"):
     """Adds a marker, nudging a few frames later when one already sits on that frame."""
     rel = int(frame_abs - tl.GetStartFrame())
     taken = set(int(f) for f in (tl.GetMarkers() or {}))
@@ -447,7 +536,7 @@ def _marker(tl, frame_abs, color, name, note="", dur=1):
         if rel + off in taken:
             continue
         try:
-            if tl.AddMarker(rel + off, color, name[:60], note, max(1, int(dur) - off), "kinetic_social"):
+            if tl.AddMarker(rel + off, color, name[:60], note, max(1, int(dur) - off), data):
                 return True
         except Exception:
             return False
@@ -520,40 +609,10 @@ def _import(pool, paths, bin_path=None):
     return [have[os.path.abspath(p)] for p in paths if os.path.abspath(p) in have]
 
 
-_END_EXCLUSIVE = None
-
-
-def _end_exclusive(pool, infos):
-    """True when this Resolve treats AppendToTimeline's endFrame as exclusive (Resolve 21 does: 0..99 gives
-    99 frames). Checked once on a throwaway timeline with a real video clip."""
-    global _END_EXCLUSIVE
-    if _END_EXCLUSIVE is not None:
-        return _END_EXCLUSIVE
-    mpi = next((i["mediaPoolItem"] for i in infos if "endFrame" in i and i.get("mediaType", 1) == 1
-                and (kt._frames_of(i["mediaPoolItem"]) or 0) > 10), None)
-    if mpi is None:
-        return True
-    project = kt._project()
-    cur = project.GetCurrentTimeline()
-    probe = pool.CreateEmptyTimeline(kt._unique(project, "zz ks endframe probe"))
-    try:
-        project.SetCurrentTimeline(probe)
-        pool.AppendToTimeline([{"mediaPoolItem": mpi, "startFrame": 0, "endFrame": 4, "mediaType": 1}])
-        got = [i.GetDuration() for i in probe.GetItemListInTrack("video", 1) or []]
-        if got and got[0] in (4, 5):
-            _END_EXCLUSIVE = got[0] == 4
-    finally:
-        pool.DeleteTimelines([probe])
-        if cur:
-            project.SetCurrentTimeline(cur)
-    return True if _END_EXCLUSIVE is None else _END_EXCLUSIVE
-
-
 def _append(pool, tl, infos):
     """AppendToTimeline with a per-clip retry (Resolve sometimes drops clips from a big batch).
     endFrame in `infos` is inclusive; it is padded when Resolve treats it as exclusive."""
-    if infos and _end_exclusive(pool, infos):
-        infos = [dict(i, endFrame=i["endFrame"] + 1) if "endFrame" in i else i for i in infos]
+    infos = rc.pad(kt._project(), pool, infos)
     placed = []
     for res in pool.AppendToTimeline(infos) or []:
         if res:
@@ -1413,6 +1472,118 @@ def co_reset(v):
 
 # ---------------------------------------------------------------- Workflow
 
+# ---------------------------------------------------------------- Long form
+
+def yt_chapters(v):
+    project, tl = kt._need_tl()
+    fps, t0 = kt._fps(tl), tl.GetStartFrame()
+    total = (tl.GetEndFrame() - t0) / fps
+    color = (v.get("color") or CHAPTER_COLOR).strip().title()
+    min_len = max(10.0, _num(v, "min", 10))
+    mode = (v.get("source") or "auto").strip().lower()
+    pts = chapter_points(tl.GetMarkers() or {}, fps, color)
+    how = "from your markers"
+    if mode.startswith("d") or (not mode.startswith("m") and len(pts) < 2):
+        env, _ = _timeline_env(tl, rate=10)
+        secs = section_points(env, 10, min_len, int(_num(v, "max", 12)))
+        drop = _drop_frame(tl)
+        pts = []
+        if drop is not None:
+            ds_ = (drop - t0) / fps
+            pts.append((ds_, "Drop"))
+            secs = [x for x in secs if abs(x - ds_) >= min_len]
+        pts += [(x, "") for x in secs]
+        how = "detected from the music"
+    chapters = chapter_list(pts, total, min_len)
+    marked = 0
+    if how.startswith("detected") and _yes(v, "mark"):
+        tl.DeleteMarkerByCustomData("ks_chapter")
+        for t, n in chapters:
+            marked += _marker(tl, t0 + int(round(t * fps)), color, n, "YouTube chapter", 1, "ks_chapter")
+    text = chapter_text(chapters, total)
+    path = os.path.join(_outdir(v, "chapters"), "%s_chapters.txt" % _safe(tl.GetName()))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    notes = []
+    if len(chapters) < 3:
+        notes.append("YouTube needs at least 3 chapters (each 10 s+): add %s markers and run again" % color)
+    if marked:
+        notes.append("added %d %s markers - rename them, then run again with source = markers" % (marked, color))
+    return "%d chapters %s -> %s%s\n\nPaste into the YouTube description:\n%s" % (
+        len(chapters), how, path, ("\n" + "; ".join(notes)) if notes else "", text)
+
+
+# ---------------------------------------------------------------- Publish
+
+def _timeline_for(project, tl, asp, method):
+    """The timeline to render `asp` from: this one if it already has that size, a matching '<name> WxH'
+    timeline you made earlier, else a new reframed copy."""
+    w, h = FORMATS[asp]
+    if _tl_size(tl) == (w, h):
+        return tl, "as is"
+    want = "%s %s" % (tl.GetName(), asp.replace(":", "x"))
+    for i in range(1, (project.GetTimelineCount() or 0) + 1):
+        t = project.GetTimelineByIndex(i)
+        if t.GetName() == want and _tl_size(t) == (w, h):
+            return t, "existing"
+    project.SetCurrentTimeline(tl)
+    if method == "fit":
+        dup = tl.DuplicateTimeline(kt._unique(project, want))
+        project.SetCurrentTimeline(dup)
+        _set_format(dup, w, h, "scaleToFit")
+        return dup, "new, letterboxed"
+    sf_reframe({"aspect": asp, "method": method})
+    return project.GetCurrentTimeline(), "new, reframed (%s)" % method
+
+
+def pb_all(v):
+    project, tl = kt._need_tl()
+    keys = [k.strip().lower() for k in (v.get("platforms") or "").replace(",", ";").split(";") if k.strip()]
+    bad = [k for k in keys if k not in PLATFORMS]
+    if bad or not keys:
+        raise RuntimeError("Platforms must be from: %s" % ", ".join(PLATFORMS))
+    fps = kt._fps(tl)
+    rng = _render_range(tl)
+    dur = ((rng[1] - rng[0] + 1) if rng else (tl.GetEndFrame() - tl.GetStartFrame())) / fps
+    groups, warn = publish_jobs(keys, dur)
+    method = (v.get("reframe") or "subject").strip().lower()
+    method = method if method in ("smart", "subject", "center", "fit") else "subject"
+    out = _outdir(v, "publish")
+    codecs = list((project.GetRenderCodecs("mp4") or {}).values())
+    base = _safe(tl.GetName())
+    jobs, lines, safe_off = [], [], 0
+    for asp, codec, ks in groups:
+        t, how = _timeline_for(project, tl, asp, method)
+        project.SetCurrentTimeline(t)
+        for i in range(1, (t.GetTrackCount("video") or 0) + 1):
+            if t.GetTrackName("video", i) == SAFE_TRACK and t.GetIsTrackEnabled("video", i):
+                t.SetTrackEnable("video", i, False)
+                safe_off += 1
+        c = codec if codec in codecs else next((x for x in codecs if codec[-3:] in x), codec)
+        project.SetCurrentRenderFormatAndCodec("mp4", c)
+        w, h = (3840, 2160) if codec == "H265" and asp == "16:9" else FORMATS[asp]
+        name = "%s_%s" % (base, "+".join(ks))
+        rs = {"TargetDir": out, "CustomName": name, "FormatWidth": w, "FormatHeight": h,
+              "ExportVideo": True, "ExportAudio": True}
+        r = _render_range(t)
+        rs.update({"SelectAllFrames": False, "MarkIn": r[0], "MarkOut": r[1]} if r else {"SelectAllFrames": True})
+        project.SetRenderSettings(rs)
+        j = project.AddRenderJob()
+        if j:
+            jobs.append(j)
+            lines.append("%s %dx%d %s from '%s' (%s)" % ("/".join(PLATFORMS[k][0] for k in ks), w, h, c, t.GetName(), how))
+    project.SetCurrentTimeline(tl)
+    if jobs and _yes(v, "start"):
+        project.StartRendering(jobs)
+    msg = "%s %d render job(s) -> %s\n%s" % ("Rendering" if jobs and _yes(v, "start") else "Queued", len(jobs), out,
+                                            "\n".join(lines))
+    if safe_off:
+        msg += "\nTurned off the safe-zone guide on %d timeline(s)" % safe_off
+    if warn:
+        msg += "\nToo long: " + "; ".join(warn) + " (use Short form > Split into parts)"
+    return msg
+
+
 def wf_bins(v):
     pool = kt._project().GetMediaPool()
     made = [p for p in (v.get("bins") or BINS).split(";") if p.strip() and _bin(pool, p.strip())]
@@ -1673,6 +1844,12 @@ TABS = [
          [("language", "Language (auto / english / spanish ...)", "auto"), ("chars", "Characters per line", "20"),
           ("lines", "Lines (1 / 2)", "1"), ("gap", "Gap between captions (frames)", "0")], sf_captions),
     ]),
+    ("Long form", [
+        ("yt_chapters", "YouTube chapters", "Writes the chapter list for your YouTube description. Uses your %s markers (or any named markers); with none, finds the sections in the music and marks them so you can rename them." % CHAPTER_COLOR,
+         [("source", "Source: auto / markers / detect", "auto"), ("color", "Chapter marker colour", CHAPTER_COLOR),
+          ("min", "Shortest chapter (sec, 10+)", "10"), ("max", "Most chapters to detect", "12"),
+          ("mark", "Add markers for detected chapters (yes/no)", "yes"), ("out", "Output folder (blank = repo/out)", "")], yt_chapters),
+    ]),
     ("Lyric video", [
         ("ly_build", "Build lyric video", "New timeline: song on A1, background clips cut on the beat, lyrics as Text+ titles (plus an SRT for exact timing).",
          [("song", "Song file", ""), ("lyrics", "Lyrics file (.lrc / .srt / .txt)", ""),
@@ -1720,6 +1897,12 @@ TABS = [
         ("wf_cleanup", "Clean up timelines", "Deletes timelines whose names match the pattern. Run once to preview, then type yes to delete.",
          [("pattern", "Name pattern (; separated, * wildcard)", "zz*;t_*"), ("bins", "Also delete empty bins (yes/no)", "no"),
           ("confirm", "Really delete (yes/no)", "no")], wf_cleanup),
+    ]),
+    ("Publish", [
+        ("pb_all", "Export for every platform", "One render per file each platform needs (TikTok, Reels and Shorts share one 9:16 file). Reuses your '<name> 9x16' style timelines, otherwise makes a reframed copy. Turns off the safe-zone guide and warns when a platform's length limit is passed.",
+         [("platforms", "Platforms (; separated): %s" % " ".join(PLATFORMS), "youtube;tiktok;reels;shorts;ig_post"),
+          ("reframe", "New copies: subject / smart / center / fit (letterbox)", "subject"),
+          ("start", "Start rendering now (yes/no)", "yes"), ("out", "Output folder (blank = repo/out)", "")], pb_all),
     ]),
     ("Preflight", [
         ("pf_check", "Check timeline", "Offline media, missing fonts in titles, gaps, flash frames, disabled clips/tracks, fps/size mismatches, safe-zone track left on.",
