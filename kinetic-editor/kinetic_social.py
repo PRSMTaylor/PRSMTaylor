@@ -478,6 +478,14 @@ def _ff(cmd):
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
 
 
+def _pmap(fn, args, workers=None):
+    """map() over ffmpeg-bound work on a few threads; results keep the input order."""
+    from concurrent.futures import ThreadPoolExecutor
+    workers = workers or max(1, min(6, (os.cpu_count() or 2) - 1))
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(fn, args))
+
+
 def _grab(path, start_s, dur_s, step, w=160, h=90):
     """rgb24 frames every `step` s from `start_s` for `dur_s` s."""
     _, out, _ = _ff(["ffmpeg", "-v", "error", "-ss", "%.3f" % max(0.0, start_s), "-t", "%.3f" % max(0.05, dur_s),
@@ -864,14 +872,17 @@ def th_find(v):
     items = [i for i in kt._video_items(tl, int(_num(v, "track", 1))) if i.GetMediaPoolItem()]
     total = sum(i.GetDuration() for i in items) / fps
     step = max(_num(v, "step", 1.0), total / 400.0, 0.25)  # cap the work at ~400 samples
-    stats, cands = [], []
+    jobs = []
     for it in items:
         path, a, d = _src_secs(it, fps)
-        if not path or not os.path.isfile(path):
-            continue
-        for k, fr in enumerate(_grab(path, a, d, step)):
+        if path and os.path.isfile(path):
+            jobs.append((path, a, d, it.GetStart()))
+    print("Sampling %d clips..." % len(jobs))
+    stats, cands = [], []
+    for (path, a, d, start), frames in zip(jobs, _pmap(lambda j: _grab(j[0], j[1], j[2], step), jobs)):
+        for k, fr in enumerate(frames):
             stats.append(frame_stats(fr, 160, 90))
-            cands.append((path, a + k * step, it.GetStart() + int(round(k * step * fps))))
+            cands.append((path, a + k * step, start + int(round(k * step * fps))))
     if not cands:
         raise RuntimeError("No readable video clips on track %s" % v.get("track", "1"))
     scores = score_frames(stats)
@@ -1388,19 +1399,17 @@ def co_match(v):
     if not ref_item:
         raise RuntimeError("No clips to match")
 
-    def mean(it):
-        path, a, d = _src_secs(it, fps)
+    def mean(src):
+        path, a, d = src
         return _mean_rgb(_grab_one(path, a + d / 2, 32, 18)) if path and os.path.isfile(path) else None
 
-    ref = mean(ref_item)
+    ref = mean(_src_secs(ref_item, fps))
     if not ref:
         raise RuntimeError("Could not read the reference clip")
     node = int(_num(v, "node", 1))
     n = 0
-    for it in items:
-        if it.GetUniqueId() == ref_item.GetUniqueId():
-            continue
-        cur = mean(it)
+    items = [it for it in items if it.GetUniqueId() != ref_item.GetUniqueId()]
+    for it, cur in zip(items, _pmap(mean, [_src_secs(it, fps) for it in items])):
         if not cur:
             continue
         sl = cdl_slope(ref, cur)
@@ -1817,7 +1826,7 @@ def pf_check(v):
 
 TABS = [
     ("Thumbnail", [
-        ("th_find", "Find best frames", "Scores frames on V1 (sharp, colourful, well exposed), saves the best as PNGs + a contact sheet, and marks them.",
+        ("th_find", "Find best frames", "Scores frames on V1 (sharp, colourful, well exposed), saves the best as PNGs + a contact sheet, and marks them. Takes ~30 s for 100 clips - Resolve is busy until it finishes.",
          [("count", "How many", "8"), ("step", "Sample every (sec)", "1"), ("gap", "Min seconds apart", "3"),
           ("punch", "Punch up contrast/colour (yes/no)", "yes"), ("markers", "Add THUMB markers (yes/no)", "yes"),
           ("track", "Video track", "1"), ("out", "Output folder (blank = repo/out)", "")], th_find),
