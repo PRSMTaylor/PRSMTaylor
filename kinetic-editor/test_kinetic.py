@@ -243,5 +243,59 @@ class DropSetTests(unittest.TestCase):
         self.assertEqual(drop_fr, 288)
 
 
+class SocialSuiteTest(unittest.TestCase):
+    def test_split_snaps_to_cuts_and_drops_short_tail(self):
+        import kinetic_social as ks
+        parts = ks.split_windows(130.0, 60.0, cuts=[58.0, 119.5])
+        self.assertEqual(parts[0], (0.0, 58.0))
+        self.assertTrue(all(b - a <= 60.0 for a, b in parts))
+        self.assertEqual(ks.split_windows(62.0, 60.0), [(0.0, 60.0)])
+
+    def test_hook_windows_do_not_overlap(self):
+        import kinetic_social as ks
+        env = [0.1] * 400
+        for i in range(100, 140):
+            env[i] = 1.0
+        for i in range(300, 330):
+            env[i] = 0.8
+        hooks = ks.hook_windows(env, 10, 5.0, n=3)
+        self.assertEqual(len(hooks), 3)
+        self.assertTrue(all(x[1] <= y[0] for x, y in zip(hooks, hooks[1:])))
+        self.assertTrue(any(a <= 10.0 < b for a, b, _ in hooks))
+
+    def test_lyric_cue_styles(self):
+        import kinetic_social as ks
+        lines = [(1.0, 3.0, "hello big world")]
+        words = ks.lyric_cues(lines, "word pop")
+        self.assertEqual([w for _, _, w in words], ["hello", "big", "world"])
+        self.assertAlmostEqual(words[-1][1], 3.0, places=2)
+        kara = ks.lyric_cues(lines, "karaoke")
+        self.assertEqual(kara[-1], (kara[-1][0], 3.0, "hello big world"))
+        self.assertEqual(ks.lyric_cues(lines, "line"), lines)
+
+    def test_sfx_plan_lands_riser_on_drop(self):
+        import kinetic_social as ks
+        ev = ks.plan_sfx([1.0, 2.0, 10.0, 11.0], drop=10.0, density=2.0)
+        self.assertIn((10.0, "riser", -4, "end"), ev)
+        self.assertFalse(any(c == "whoosh" and abs(t + 0.25 - 10.0) < 0.01 for t, c, _, _ in ev))
+
+    def test_cdl_gaps_pan_crop(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.cdl_slope((0.5, 0.5, 0.5), (0.25, 0.5, 0.01)), (1.6, 1.0, 1.6))
+        self.assertEqual(ks.find_gaps([(0, 10), (12, 20)], 0, 25), [(10, 12), (20, 25)])
+        self.assertEqual(ks.pan_for(0.0, 1920, 1080, 1080, 1920), ks.pan_for(-5.0, 1920, 1080, 1080, 1920))
+        self.assertEqual(ks.pan_for(0.5, 1920, 1080, 1080, 1920), 0.0)
+        self.assertAlmostEqual(ks.crop_center([0] * 8 + [5, 5], 0.2), 0.9)
+
+    def test_safe_zone_png(self):
+        import zlib
+        import kinetic_social as ks
+        data = ks.png_bytes(40, 30, ks.safe_zone_rows(40, 30, (0.1, 0.2, 0.05, 0.1)))
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        self.assertEqual(struct.unpack(">II", data[16:24]), (40, 30))
+        raw = zlib.decompress(data[data.index(b"IDAT") + 4:-16])
+        self.assertEqual(len(raw), 30 * (1 + 40 * 4))
+
+
 if __name__ == "__main__":
     unittest.main()

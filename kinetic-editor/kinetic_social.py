@@ -1,0 +1,1638 @@
+"""KINETIC Social Suite - one DaVinci Resolve window (Workspace > Scripts > Edit > "Kinetic - Social Suite").
+
+Tabs: Thumbnail, Short form, Lyric video, Sound bed, Color, Workflow, Preflight. Each tab has a list of
+actions; pick one, fill the fields, press RUN. Pure helpers (frame scoring, hook/split windows, SFX planning,
+CDL matching, font names, PNG overlays, word timings) are plain functions so they can be unit-tested.
+"""
+import fnmatch
+import json
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+for _p in ("/opt/homebrew/bin", "/usr/local/bin"):  # Resolve launches scripts with a minimal PATH
+    if os.path.isdir(_p) and _p not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+import kinetic_tools as kt  # noqa: E402
+
+OUT = os.path.join(HERE, "out", "social_suite")
+HUB_CFG = os.path.join(os.path.expanduser("~"), ".kinetic_editor.json")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+FORMATS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "4:5": (1080, 1350), "1:1": (1080, 1080)}
+# approximate UI-covered margins as fractions of the frame (top, bottom, left, right)
+SAFE_ZONES = {"tiktok": (0.08, 0.20, 0.04, 0.12), "reels": (0.11, 0.22, 0.04, 0.11),
+              "shorts": (0.075, 0.19, 0.04, 0.13)}
+PRESETS = {"KS YouTube 1080p": (1920, 1080, "H264"), "KS YouTube 4K": (3840, 2160, "H265"),
+           "KS Vertical 1080x1920": (1080, 1920, "H264"), "KS Instagram 4x5": (1080, 1350, "H264"),
+           "KS Square 1080": (1080, 1080, "H264")}
+BINS = "Footage/A-Roll;Footage/B-Roll;Footage/Drone;Audio/Music;Audio/SFX;Audio/VO;Graphics;Stills;Thumbnails;Exports"
+FONT_DIRS = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
+             os.path.expanduser("~/Library/Fonts"), "/usr/share/fonts", os.path.expanduser("~/.fonts"),
+             os.path.expanduser("~/.local/share/fonts"), os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"),
+             os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts")]
+LYRIC_STYLES = ("line", "karaoke", "word pop", "lower third")
+
+
+# ---------------------------------------------------------------- pure helpers
+
+def frame_stats(rgb, w, h):
+    """Sharpness (Laplacian variance), saturation and brightness (0..1) of one rgb24 frame."""
+    n = w * h
+    gray = [0] * n
+    sat = lum = 0
+    for i in range(n):
+        r, g, b = rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]
+        y = (299 * r + 587 * g + 114 * b) // 1000
+        gray[i] = y
+        lum += y
+        sat += max(r, g, b) - min(r, g, b)
+    s1 = s2 = 0
+    cnt = 0
+    for y in range(1, h - 1):
+        row = y * w
+        for x in range(1, w - 1):
+            i = row + x
+            v = 4 * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - w] - gray[i + w]
+            s1 += v
+            s2 += v * v
+            cnt += 1
+    var = (s2 / cnt - (s1 / cnt) ** 2) if cnt else 0.0
+    return {"sharp": var, "sat": sat / (255.0 * n), "bright": lum / (255.0 * n)}
+
+
+def score_frames(stats):
+    """0..1 score per frame: sharpness ranked within the batch, colourfulness, and sensible exposure."""
+    order = sorted(range(len(stats)), key=lambda i: stats[i]["sharp"])
+    top = max(1, len(stats) - 1)
+    rank = {i: (k / top if len(stats) > 1 else 1.0) for k, i in enumerate(order)}
+    out = []
+    for i, s in enumerate(stats):
+        expo = max(0.0, 1.0 - abs(s["bright"] - 0.5) * 2.2)
+        usable = 0.0 if s["bright"] < 0.08 or s["bright"] > 0.95 else 1.0
+        out.append(usable * (0.45 * rank[i] + 0.3 * min(1.0, s["sat"] * 2.5) + 0.25 * expo))
+    return out
+
+
+def pick_spaced(cands, n, gap):
+    """Top `n` of [(score, time_s, payload)] at least `gap` seconds apart."""
+    chosen = []
+    for c in sorted(cands, key=lambda c: -c[0]):
+        if len(chosen) >= n:
+            break
+        if all(abs(c[1] - o[1]) >= gap for o in chosen):
+            chosen.append(c)
+    return chosen
+
+
+def column_interest(rgb, w, h):
+    """Per-column 'something interesting here' weight: edge strength plus colourfulness."""
+    cols = [0.0] * w
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            i = 3 * (y * w + x)
+            r, g, b = rgb[i], rgb[i + 1], rgb[i + 2]
+            gx = abs(rgb[i + 3] - rgb[i - 3]) + abs(rgb[i + 4] - rgb[i - 2]) + abs(rgb[i + 5] - rgb[i - 1])
+            j = 3 * w
+            gy = abs(rgb[i + j] - rgb[i - j]) + abs(rgb[i + j + 1] - rgb[i - j + 1]) + abs(rgb[i + j + 2] - rgb[i - j + 2])
+            cols[x] += gx + gy + 0.5 * (max(r, g, b) - min(r, g, b))
+    return cols
+
+
+def crop_center(weights, frac):
+    """Centre (0..1) of the window covering `frac` of the width that holds the most weight."""
+    n = len(weights)
+    if n == 0 or frac >= 1:
+        return 0.5
+    k = max(1, int(round(n * frac)))
+    cur = best = sum(weights[:k])
+    at = 0
+    for s in range(1, n - k + 1):
+        cur += weights[s + k - 1] - weights[s - 1]
+        if cur > best:
+            best, at = cur, s
+    return (at + k / 2.0) / n
+
+
+def pan_for(center, src_w, src_h, tl_w, tl_h):
+    """Resolve Pan (timeline pixels) that puts source x=`center` (0..1) in the middle of a fill-cropped frame."""
+    s = max(tl_w / float(src_w), tl_h / float(src_h))
+    sw = src_w * s
+    slack = max(0.0, (sw - tl_w) / 2.0)
+    return round(max(-slack, min(slack, (0.5 - center) * sw)), 1)
+
+
+def hook_windows(env, rate, length, n=3, min_gap=0.0):
+    """Best `n` non-overlapping windows [(start_s, end_s, score)] of `length` s: loud, busy, and with a
+    jump in energy right at the start (a good scroll-stopper)."""
+    L = int(round(length * rate))
+    if not env:
+        return []
+    if len(env) <= L:
+        return [(0.0, len(env) / float(rate), 1.0)]
+    mx = max(env) or 1.0
+    flux = [0.0] + [max(0.0, env[i] - env[i - 1]) for i in range(1, len(env))]
+    fm = max(flux) or 1.0
+    val = [env[i] / mx + 0.6 * flux[i] / fm for i in range(len(env))]
+    pre = [0.0]
+    for x in val:
+        pre.append(pre[-1] + x)
+    epre = [0.0]
+    for x in env:
+        epre.append(epre[-1] + x)
+    r2 = max(1, int(2 * rate))
+    step = max(1, int(rate / 4))
+    cands = []
+    for s in range(0, len(env) - L + 1, step):
+        body = (pre[s + L] - pre[s]) / L
+        before = (epre[s] - epre[max(0, s - r2)]) / max(1, s - max(0, s - r2)) if s else 0.0
+        after = (epre[s + r2] - epre[s]) / r2
+        cands.append((body + 0.5 * max(0.0, after - before) / mx, s))
+    out = []
+    for sc, s in sorted(cands, reverse=True):
+        if len(out) >= n:
+            break
+        a, b = s / float(rate), (s + L) / float(rate)
+        if all(b + min_gap <= o[0] or a >= o[1] + min_gap for o in out):
+            out.append((a, b, round(sc, 3)))
+    return sorted(out)
+
+
+def snap_back(t, points, tol):
+    """Latest point in [t - tol, t] (cut points), else t."""
+    best = None
+    for p in points:
+        if t - tol <= p <= t and (best is None or p > best):
+            best = p
+    return t if best is None else best
+
+
+def split_windows(total, length, cuts=(), tol=3.0, min_last=5.0):
+    """Consecutive [(a, b)] parts of at most `length` s; each end moves back to a cut within `tol` s.
+    A tail shorter than `min_last` s is dropped."""
+    out, a = [], 0.0
+    while total - a > 1e-6:
+        b = min(total, a + length)
+        if b < total:
+            b2 = snap_back(b, [c for c in cuts if c > a + 1.0], tol)
+            b = b2 if b2 > a else b
+        if b - a < min_last and out:
+            break
+        out.append((round(a, 3), round(b, 3)))
+        a = b
+    return out
+
+
+def word_timings(a, b, text):
+    """Spread a line's words over [a, b] by word length: [(start, end, word)]."""
+    words = text.split()
+    if not words:
+        return []
+    weights = [len(w) + 1 for w in words]
+    tot = float(sum(weights))
+    out, t = [], a
+    for w, k in zip(words, weights):
+        d = (b - a) * k / tot
+        out.append((round(t, 3), round(t + d, 3), w))
+        t += d
+    return out
+
+
+def lyric_cues(lines, style):
+    """Cues [(start, end, text)] for a lyric style: line / lower third, word pop (one word at a time),
+    karaoke (the line builds up word by word)."""
+    style = (style or "line").lower()
+    if style.startswith("word"):
+        return [c for a, b, t in lines for c in word_timings(a, b, t)]
+    if style.startswith("kara"):
+        out = []
+        for a, b, t in lines:
+            ws = word_timings(a, b, t)
+            for k, (wa, _, _) in enumerate(ws):
+                end = ws[k + 1][0] if k + 1 < len(ws) else b
+                out.append((wa, end, " ".join(w for _, _, w in ws[:k + 1])))
+        return out
+    return [(a, b, t) for a, b, t in lines]
+
+
+def plan_sfx(cuts, drop=None, hits=(), total=None, density=1.0, rng=None, lead=0.25, min_gap=0.35):
+    """SFX events [(time_s, category, gain_db, anchor)]. anchor 'end' = the sound should END at time_s
+    (risers land on the drop). Whooshes lead into cuts, impacts land on the drop and on marked hits."""
+    rng = rng or random.Random(0)
+    ev = []
+    if drop is not None:
+        ev += [(drop, "riser", -4, "end"), (drop, "impact", 0, "start"), (drop, "glitch", -9, "start")]
+    ev += [(t, "hit", -3, "start") for t in hits]
+    last = -1e9
+    for t in sorted(cuts):
+        if drop is not None and abs(t - drop) < 0.5:
+            continue
+        if t - last < min_gap:
+            continue
+        if rng.random() < min(1.0, 0.5 * density):
+            ev.append((max(0.0, t - lead), "whoosh", -8, "start"))
+            last = t
+            if rng.random() < 0.25 * density:
+                ev.append((t, "glitch", -12, "start"))
+    if total is not None:
+        ev = [e for e in ev if 0 <= e[0] < total]
+    return sorted(ev)
+
+
+def cdl_slope(ref, cur, lo=0.6, hi=1.6):
+    """Per-channel CDL slope that moves `cur` mean RGB (0..1) onto `ref` (white balance + exposure)."""
+    return tuple(round(max(lo, min(hi, r / max(c, 1e-3))), 4) for r, c in zip(ref, cur))
+
+
+def find_gaps(spans, start, end, min_frames=1):
+    """Uncovered [(a, b)] frames between `start` and `end` given [(s, e)] spans."""
+    gaps, cur = [], start
+    for s, e in sorted(spans):
+        if s - cur >= min_frames:
+            gaps.append((cur, s))
+        cur = max(cur, e)
+    if end - cur >= min_frames:
+        gaps.append((cur, end))
+    return gaps
+
+
+def match_any(name, patterns):
+    """Case-insensitive glob match against ';'-separated patterns."""
+    pats = [p.strip().lower() for p in (patterns or "").split(";") if p.strip()]
+    return any(fnmatch.fnmatch((name or "").lower(), p) for p in pats)
+
+
+def font_names(path):
+    """Lower-case family / full / PostScript names in a .ttf / .otf / .ttc file."""
+    names = set()
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if len(head) < 12:
+            return names
+        if head[:4] == b"ttcf":
+            count = struct.unpack(">I", head[8:12])[0]
+            offs = list(struct.unpack(">%dI" % min(count, 64), f.read(4 * min(count, 64))))
+        else:
+            offs = [0]
+        for off in offs:
+            f.seek(off + 4)
+            num = struct.unpack(">H", f.read(2))[0]
+            f.seek(off + 12)
+            table = None
+            for _ in range(num):
+                tag, _, toff, tlen = struct.unpack(">4sIII", f.read(16))
+                if tag == b"name":
+                    table = (toff, tlen)
+                    break
+            if not table:
+                continue
+            f.seek(table[0])
+            data = f.read(table[1])
+            if len(data) < 6:
+                continue
+            _, count, soff = struct.unpack(">HHH", data[:6])
+            for k in range(count):
+                rec = data[6 + 12 * k:18 + 12 * k]
+                if len(rec) < 12:
+                    break
+                pid, _, _, nid, ln, so = struct.unpack(">HHHHHH", rec)
+                if nid not in (1, 4, 6, 16):
+                    continue
+                raw = data[soff + so:soff + so + ln]
+                txt = raw.decode("utf-16-be", "ignore") if pid in (0, 3) else raw.decode("latin-1", "ignore")
+                if txt.strip():
+                    names.add(txt.strip().lower())
+    return names
+
+
+def safe_zone_rows(w, h, zone, shade=(255, 40, 40, 90), line=(255, 220, 0, 230), thick=4):
+    """RGBA rows for a safe-zone guide: shaded where the app UI covers the video, a yellow box around
+    the safe area, transparent elsewhere."""
+    top, bot, left, right = (int(round(z * d)) for z, d in zip(zone, (h, h, w, w)))
+    full = bytes(shade) * w
+    clear = bytes((0, 0, 0, 0))
+    mid = bytes(shade) * left + bytes(line) * thick + clear * max(0, w - left - right - 2 * thick) + \
+        bytes(line) * thick + bytes(shade) * right
+    edge = bytes(shade) * left + bytes(line) * max(0, w - left - right) + bytes(shade) * right
+    rows = []
+    for y in range(h):
+        if y < top or y >= h - bot:
+            rows.append(full)
+        elif y < top + thick or y >= h - bot - thick:
+            rows.append(edge)
+        else:
+            rows.append(mid)
+    return rows
+
+
+def png_bytes(w, h, rows):
+    """Minimal RGBA PNG encoder (no Pillow needed)."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def hex_rgb(s, default=(1.0, 1.0, 1.0)):
+    s = (s or "").strip().lstrip("#")
+    if len(s) != 6:
+        return default
+    try:
+        return tuple(int(s[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except ValueError:
+        return default
+
+
+# ---------------------------------------------------------------- Resolve helpers
+
+def _yes(v, k, d="yes"):
+    return (v.get(k) or d).strip().lower().startswith("y")
+
+
+def _num(v, k, d):
+    try:
+        return float(v.get(k) or d)
+    except ValueError:
+        return float(d)
+
+
+def _safe(name):
+    return "".join(c if c.isalnum() or c in "-_ " else "_" for c in name).strip() or "timeline"
+
+
+def _outdir(v, sub):
+    d = (v.get("out") or "").strip() or os.path.join(OUT, sub)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _ff(cmd):
+    """Run ffmpeg, return (returncode, stdout bytes, stderr text)."""
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=kt.NOWIN)
+    except FileNotFoundError:
+        raise RuntimeError("ffmpeg not found - install it (brew install ffmpeg)")
+    return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
+
+
+def _grab(path, start_s, dur_s, step, w=160, h=90):
+    """rgb24 frames every `step` s from `start_s` for `dur_s` s."""
+    _, out, _ = _ff(["ffmpeg", "-v", "error", "-ss", "%.3f" % max(0.0, start_s), "-t", "%.3f" % max(0.05, dur_s),
+                     "-i", path, "-vf", "fps=1/%g,scale=%d:%d" % (step, w, h), "-an",
+                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    size = w * h * 3
+    return [out[i:i + size] for i in range(0, len(out) - size + 1, size)]
+
+
+def _grab_one(path, t, w=160, h=90):
+    _, out, _ = _ff(["ffmpeg", "-v", "error", "-ss", "%.3f" % max(0.0, t), "-i", path, "-frames:v", "1",
+                     "-vf", "scale=%d:%d" % (w, h), "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    return out[:w * h * 3] if len(out) >= w * h * 3 else b""
+
+
+def _mean_rgb(frame):
+    n = len(frame) // 3
+    if not n:
+        return None
+    return tuple(sum(frame[c::3]) / (255.0 * n) for c in range(3))
+
+
+def _cfps(mpi, fps):
+    try:
+        return float(mpi.GetClipProperty("FPS") or fps) or fps
+    except (TypeError, ValueError):
+        return fps
+
+
+def _res(mpi):
+    import re
+    m = re.match(r"(\d+)\s*x\s*(\d+)", str(mpi.GetClipProperty("Resolution") or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _src_secs(item, fps):
+    """(file path, source start seconds, timeline duration seconds) of a timeline item."""
+    mpi = item.GetMediaPoolItem()
+    if not mpi:
+        return "", 0.0, 0.0
+    return kt._path(item), kt._src_start(item) / _cfps(mpi, fps), item.GetDuration() / fps
+
+
+def _tl_size(tl):
+    try:
+        return int(tl.GetSetting("timelineResolutionWidth")), int(tl.GetSetting("timelineResolutionHeight"))
+    except (TypeError, ValueError):
+        return 1920, 1080
+
+
+def _marker(tl, frame_abs, color, name, note="", dur=1):
+    try:
+        return bool(tl.AddMarker(int(frame_abs - tl.GetStartFrame()), color, name[:60], note, max(1, int(dur)),
+                                 "kinetic_social"))
+    except Exception:
+        return False
+
+
+def _markers(tl):
+    """[(abs frame, name, color)] of timeline markers."""
+    base = tl.GetStartFrame()
+    return sorted((base + int(f), m.get("name", ""), m.get("color", "")) for f, m in (tl.GetMarkers() or {}).items())
+
+
+def _drop_frame(tl):
+    for f, name, _ in _markers(tl):
+        if name.strip().upper() == "DROP":
+            return f
+    return None
+
+
+def _cuts(tl, track=1):
+    return [i.GetStart() for i in kt._video_items(tl, track)][1:]
+
+
+def _set_format(tl, w, h, fit="scaleToCrop"):
+    for k, val in (("useCustomSettings", "1"), ("timelineResolutionWidth", str(w)),
+                   ("timelineResolutionHeight", str(h)), ("timelineOutputResolutionWidth", str(w)),
+                   ("timelineOutputResolutionHeight", str(h)), ("timelineInputResMismatchBehavior", fit)):
+        tl.SetSetting(k, val)
+
+
+def _all_clips(folder, out=None):
+    out = [] if out is None else out
+    out += folder.GetClipList() or []
+    for sub in folder.GetSubFolderList() or []:
+        _all_clips(sub, out)
+    return out
+
+
+def _bin(pool, path):
+    """Media pool folder at 'A/B' (created as needed)."""
+    cur = pool.GetRootFolder()
+    for part in [p for p in path.replace("\\", "/").split("/") if p.strip()]:
+        nxt = next((s for s in cur.GetSubFolderList() or [] if s.GetName() == part.strip()), None)
+        cur = nxt or pool.AddSubFolder(cur, part.strip())
+        if not cur:
+            raise RuntimeError("Could not create bin %s" % path)
+    return cur
+
+
+def _import(pool, paths, bin_path=None):
+    """Media pool clips for `paths` (reuses clips already in the pool)."""
+    have = {}
+    for c in _all_clips(pool.GetRootFolder()):
+        p = c.GetClipProperty("File Path")
+        if p:
+            have.setdefault(os.path.abspath(p), c)
+    missing = [p for p in paths if os.path.abspath(p) not in have]
+    if missing:
+        prev = pool.GetCurrentFolder()
+        if bin_path:
+            pool.SetCurrentFolder(_bin(pool, bin_path))
+        for c in pool.ImportMedia(missing) or []:
+            have[os.path.abspath(c.GetClipProperty("File Path") or "")] = c
+        if bin_path and prev:
+            pool.SetCurrentFolder(prev)
+    return [have[os.path.abspath(p)] for p in paths if os.path.abspath(p) in have]
+
+
+def _append(pool, tl, infos):
+    """AppendToTimeline with a per-clip retry (Resolve sometimes drops clips from a big batch)."""
+    placed = []
+    for res in pool.AppendToTimeline(infos) or []:
+        if res:
+            placed.append(res)
+    if len(placed) < len(infos):
+        have = {(i.GetTrackTypeAndIndex()[1] if callable(getattr(i, "GetTrackTypeAndIndex", None)) else 0, i.GetStart())
+                for i in placed}
+        for info in infos:
+            if (info.get("trackIndex", 1), info.get("recordFrame")) in have:
+                continue
+            try:
+                got = pool.AppendToTimeline([info]) or []
+                placed += [g for g in got if g]
+            except Exception:
+                pass
+    return placed
+
+
+def _rebuild_range(project, tl, a, b, name):
+    """New timeline holding [a, b) (absolute frames) of every clip on every track of `tl`.
+    Titles / generators (no media pool clip) are skipped."""
+    pool = project.GetMediaPool()
+    fps = kt._fps(tl)
+    w, h = _tl_size(tl)
+    new = pool.CreateEmptyTimeline(kt._unique(project, name))
+    if not new:
+        raise RuntimeError("Could not create timeline %s" % name)
+    project.SetCurrentTimeline(new)
+    _set_format(new, w, h, tl.GetSetting("timelineInputResMismatchBehavior") or "scaleToCrop")
+    for kind in ("video", "audio"):
+        while (new.GetTrackCount(kind) or 0) < (tl.GetTrackCount(kind) or 0):
+            if not (new.AddTrack(kind) if kind == "video" else new.AddTrack(kind, "stereo")):
+                break
+    base = new.GetStartFrame()
+    infos, props, skipped = [], [], 0
+    for kind, mt in (("video", 1), ("audio", 2)):
+        for t in range(1, (tl.GetTrackCount(kind) or 0) + 1):
+            for it in tl.GetItemListInTrack(kind, t) or []:
+                s, e = it.GetStart(), it.GetEnd()
+                if e <= a or s >= b:
+                    continue
+                mpi = it.GetMediaPoolItem()
+                if not mpi:
+                    skipped += 1
+                    continue
+                cf = _cfps(mpi, fps)
+                lo, hi = max(s, a), min(e, b)
+                src0 = kt._src_start(it) + (lo - s) * cf / fps
+                info = {"mediaPoolItem": mpi, "startFrame": int(round(src0)),
+                        "endFrame": int(round(src0 + (hi - lo) * cf / fps)) - 1,
+                        "mediaType": mt, "trackIndex": t, "recordFrame": base + lo - a}
+                infos.append(info)
+                props.append((info, it) if kind == "video" else None)
+    placed = _append(pool, new, infos)
+    keys = ("Pan", "Tilt", "ZoomX", "ZoomY", "RotationAngle", "CropLeft", "CropRight", "CropTop", "CropBottom",
+            "Opacity", "FlipX", "FlipY")
+    by_pos = {}
+    for p in placed:
+        by_pos[p.GetStart()] = by_pos.get(p.GetStart(), []) + [p]
+    for pr in props:
+        if not pr:
+            continue
+        info, src = pr
+        for p in by_pos.get(info["recordFrame"], []):
+            if p.GetTrackTypeAndIndex() == ["video", info["trackIndex"]]:
+                for k in keys:
+                    try:
+                        val = src.GetProperty(k)
+                        if val is not None:
+                            p.SetProperty(k, val)
+                    except Exception:
+                        pass
+    return new, len(placed), len(infos), skipped
+
+
+def _timeline_env(tl, rate=10):
+    """Loudness envelope of the longest audio clip, laid out in timeline seconds."""
+    import kinetic_dropset as ds
+    fps = kt._fps(tl)
+    best = None
+    for t in range(1, (tl.GetTrackCount("audio") or 0) + 1):
+        for it in tl.GetItemListInTrack("audio", t) or []:
+            if kt._path(it) and (best is None or it.GetDuration() > best.GetDuration()):
+                best = it
+    total = (tl.GetEndFrame() - tl.GetStartFrame()) / fps
+    arr = [0.0] * int(total * rate + 1)
+    if best is None:
+        return arr, None
+    path, src_s, dur_s = _src_secs(best, fps)
+    env = ds._envelope(path, rate=rate, max_sec=src_s + dur_s + 1)
+    off = (best.GetStart() - tl.GetStartFrame()) / fps
+    for k in range(int(dur_s * rate)):
+        i, j = int((off * rate)) + k, int(src_s * rate) + k
+        if 0 <= i < len(arr) and j < len(env):
+            arr[i] = env[j]
+    return arr, best
+
+
+def _lut_root():
+    if sys.platform == "darwin":
+        return "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
+    if os.name == "nt":
+        return os.path.join(os.environ.get("PROGRAMDATA", "C:\\ProgramData"), "Blackmagic Design",
+                            "DaVinci Resolve", "Support", "LUT")
+    return "/opt/resolve/LUT"
+
+
+def _install_lut(path):
+    """Copy a .cube into Resolve's master LUT folder (SetLUT only accepts LUTs Resolve has discovered)."""
+    dst_dir = os.path.join(_lut_root(), "Kinetic")
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, os.path.basename(path))
+        if os.path.abspath(dst) != os.path.abspath(path):
+            shutil.copyfile(path, dst)
+        kt._project().RefreshLUTList()
+        return dst
+    except OSError:
+        return path
+
+
+def _graph(item):
+    g = getattr(item, "GetNodeGraph", None)
+    try:
+        return g() if callable(g) else None
+    except Exception:
+        return None
+
+
+def _scope_items(tl, scope):
+    """Video items for a scope: all / before drop / after drop / track N."""
+    scope = (scope or "all").strip().lower()
+    drop = _drop_frame(tl)
+    out = []
+    tracks = range(1, (tl.GetTrackCount("video") or 0) + 1)
+    if scope.startswith("track"):
+        try:
+            tracks = [int(scope.split()[-1])]
+        except ValueError:
+            pass
+    for t in tracks:
+        for it in tl.GetItemListInTrack("video", t) or []:
+            if not it.GetMediaPoolItem():
+                continue
+            if scope.startswith("before") and drop is not None and it.GetStart() >= drop:
+                continue
+            if scope.startswith("after") and drop is not None and it.GetStart() < drop:
+                continue
+            out.append(it)
+    return out
+
+
+def _maybe_dup(project, tl, v, suffix):
+    if _yes(v, "dup"):
+        dup = tl.DuplicateTimeline(kt._unique(project, "%s %s" % (tl.GetName(), suffix)))
+        if dup:
+            project.SetCurrentTimeline(dup)
+            return dup
+    return tl
+
+
+def _hub_sfx():
+    try:
+        with open(HUB_CFG, encoding="utf-8") as f:
+            c = json.load(f)
+        return ";".join(x for x in (c.get("sfx", ""), c.get("sfx2", "")) if x)
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------- Thumbnail
+
+def th_find(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    items = [i for i in kt._video_items(tl, int(_num(v, "track", 1))) if i.GetMediaPoolItem()]
+    total = sum(i.GetDuration() for i in items) / fps
+    step = max(_num(v, "step", 1.0), total / 400.0, 0.25)  # cap the work at ~400 samples
+    stats, cands = [], []
+    for it in items:
+        path, a, d = _src_secs(it, fps)
+        if not path or not os.path.isfile(path):
+            continue
+        for k, fr in enumerate(_grab(path, a, d, step)):
+            stats.append(frame_stats(fr, 160, 90))
+            cands.append((path, a + k * step, it.GetStart() + int(round(k * step * fps))))
+    if not cands:
+        raise RuntimeError("No readable video clips on track %s" % v.get("track", "1"))
+    scores = score_frames(stats)
+    picks = pick_spaced([(s, c[2] / fps, c) for s, c in zip(scores, cands)], int(_num(v, "count", 8)),
+                        _num(v, "gap", 3.0))
+    out = _outdir(v, os.path.join("thumbnails", _safe(tl.GetName())))
+    for old in os.listdir(out):
+        if old.startswith("thumb_") and old.endswith(".png"):
+            os.remove(os.path.join(out, old))
+    vf = "eq=contrast=1.08:saturation=1.3:brightness=0.02,unsharp=5:5:0.8,vignette=PI/6" if _yes(v, "punch") else "null"
+    saved = 0
+    for n, (s, _, (path, t, frame)) in enumerate(sorted(picks, key=lambda p: p[2][2])):
+        dst = os.path.join(out, "thumb_%02d.png" % (n + 1))
+        rc, _, err = _ff(["ffmpeg", "-y", "-v", "error", "-ss", "%.3f" % t, "-i", path, "-frames:v", "1",
+                          "-vf", vf, dst])
+        if rc == 0 and os.path.isfile(dst):
+            saved += 1
+            if _yes(v, "markers"):
+                _marker(tl, frame, "Purple", "THUMB %d" % (n + 1), "score %.2f - %s @ %.2fs" % (s, os.path.basename(path), t))
+    rows = (saved + 3) // 4
+    sheet = os.path.join(out, "contact_sheet.jpg")
+    if saved:
+        _ff(["ffmpeg", "-y", "-v", "error", "-framerate", "1", "-i", os.path.join(out, "thumb_%02d.png"),
+             "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2,tile=4x%d" % rows,
+             "-frames:v", "1", sheet])
+    _remember("th_build", "stills", out)
+    return "Saved %d best frames (from %d samples) to %s%s" % (saved, len(cands), out,
+                                                              " + contact_sheet.jpg" if os.path.isfile(sheet) else "")
+
+
+def _title_comp(item, title, sub, font, size, color, pos):
+    """Burn title (+ subtitle) into a clip with a Fusion comp: MediaIn -> Merge(Text+) -> MediaOut."""
+    comp = item.AddFusionComp() if callable(getattr(item, "AddFusionComp", None)) else None
+    if not comp:
+        return False
+    mi, mo = comp.FindTool("MediaIn1"), comp.FindTool("MediaOut1")
+    if not (mi and mo):
+        return False
+    y = {"top": 0.82, "center": 0.5, "bottom": 0.18}.get((pos or "bottom").lower(), 0.18)
+    r, g, b = hex_rgb(color)
+    last = mi
+    for k, (text, scale, dy) in enumerate(((title, 1.0, 0.0), (sub, 0.45, -0.09 * (size / 0.12)))):
+        if not text:
+            continue
+        txt = comp.AddTool("TextPlus", 1, 2 + k)
+        mg = comp.AddTool("Merge", 2, 2 + k)
+        if not (txt and mg):
+            return False
+        for key, val in (("StyledText", text), ("Font", font or "Arial"), ("Style", "Bold"),
+                         ("Size", size * scale), ("Center", {1: 0.5, 2: y + dy}), ("Red1", r), ("Green1", g),
+                         ("Blue1", b), ("Enabled2", 1), ("Thickness2", 0.08), ("Red2", 0), ("Green2", 0),
+                         ("Blue2", 0), ("Enabled3", 1), ("Red3", 0), ("Green3", 0), ("Blue3", 0)):
+            try:
+                txt.SetInput(key, val)
+            except Exception:
+                pass
+        mg.ConnectInput("Background", last)
+        mg.ConnectInput("Foreground", txt)
+        last = mg
+    mo.ConnectInput("Input", last)
+    return True
+
+
+def th_build(v):
+    import kinetic_dropset as ds
+    project = kt._project()
+    pool = project.GetMediaPool()
+    folder = v.get("stills") or ""
+    files = [f for f in ds.files_in(folder, IMAGE_EXT) if not os.path.basename(f).startswith("contact_sheet")]
+    if not files:
+        raise RuntimeError("No stills in '%s' - run 'Find best frames' first or name a folder" % folder)
+    clips = _import(pool, files, "Thumbnails")
+    aspects = ["16:9", "9:16"] if (v.get("aspect") or "").lower() == "both" else [v.get("aspect") or "16:9"]
+    made = []
+    for asp in aspects:
+        w, h = FORMATS.get(asp, FORMATS["16:9"])
+        tl = pool.CreateEmptyTimeline(kt._unique(project, "Thumbnails %s" % asp.replace(":", "x")))
+        if not tl:
+            continue
+        project.SetCurrentTimeline(tl)
+        _set_format(tl, w, h)
+        fps = kt._fps(tl)
+        hold = int(round(2 * fps))
+        base = tl.GetStartFrame()
+        placed = _append(pool, tl, [{"mediaPoolItem": c, "startFrame": 0, "endFrame": hold - 1, "trackIndex": 1,
+                                     "recordFrame": base + k * hold} for k, c in enumerate(clips)])
+        titled = 0
+        if v.get("title"):
+            for it in placed:
+                try:
+                    if _title_comp(it, v.get("title"), v.get("sub"), v.get("font"), _num(v, "size", 0.12),
+                                   v.get("color") or "FFFFFF", v.get("pos")):
+                        titled += 1
+                except Exception as e:
+                    print("title failed: %s" % e)
+        made.append("%s (%d stills, %d titled)" % (tl.GetName(), len(placed), titled))
+    return "Built %s. Tweak the text on the Fusion page, then use 'Export thumbnails'." % ", ".join(made)
+
+
+def th_export(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    out = _outdir(v, os.path.join("thumbnails", "export", _safe(tl.GetName())))
+    ext = "." + (v.get("format") or "png").lower().strip(".")
+    n = 0
+    for k, it in enumerate(kt._video_items(tl, 1)):
+        frame = it.GetStart() + max(0, it.GetDuration() // 2)
+        tl.SetCurrentTimecode(kt._tc(tl, frame, fps))
+        if project.ExportCurrentFrameAsStill(os.path.join(out, "%s_%02d%s" % (_safe(tl.GetName()), k + 1, ext))):
+            n += 1
+    return "Exported %d stills to %s" % (n, out)
+
+
+# ---------------------------------------------------------------- Short form
+
+def sf_reframe(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    asp = v.get("aspect") or "9:16"
+    if asp not in FORMATS:
+        raise RuntimeError("Aspect must be one of %s" % ", ".join(FORMATS))
+    w, h = FORMATS[asp]
+    method = (v.get("method") or "smart").lower()
+    dup = tl.DuplicateTimeline(kt._unique(project, "%s %s" % (tl.GetName(), asp.replace(":", "x"))))
+    if not dup:
+        raise RuntimeError("Could not duplicate the timeline")
+    project.SetCurrentTimeline(dup)
+    _set_format(dup, w, h)
+    smart = panned = 0
+    for t in range(1, (dup.GetTrackCount("video") or 0) + 1):
+        for it in dup.GetItemListInTrack("video", t) or []:
+            mpi = it.GetMediaPoolItem()
+            if not mpi:
+                continue
+            sw, sh = _res(mpi)
+            if sw and sh and abs(sw / float(sh) - w / float(h)) < 0.05:
+                continue  # already the right shape
+            if method == "smart":
+                try:
+                    if it.SmartReframe():
+                        smart += 1
+                        continue
+                except Exception:
+                    pass
+            if method in ("smart", "subject") and sw and sh:
+                path, a, d = _src_secs(it, fps)
+                fr = _grab_one(path, a + d / 2) if path and os.path.isfile(path) else b""
+                if fr:
+                    s = max(w / float(sw), h / float(sh))
+                    c = crop_center(column_interest(fr, 160, 90), w / (sw * s))
+                    if it.SetProperty("Pan", pan_for(c, sw, sh, w, h)):
+                        panned += 1
+    return "Made '%s' (%dx%d): %d clips Smart Reframed, %d panned to the subject, rest centre-cropped" % (
+        dup.GetName(), w, h, smart, panned)
+
+
+def sf_hooks(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    rate = 10
+    env, src = _timeline_env(tl, rate)
+    if src is None:
+        raise RuntimeError("Needs an audio clip on the timeline to find the loudest / busiest moments")
+    length = _num(v, "length", 15)
+    wins = hook_windows(env, rate, length, int(_num(v, "count", 3)), 2.0)
+    cuts = [(c - tl.GetStartFrame()) / fps for c in _cuts(tl)]
+    built = []
+    for n, (a, b, sc) in enumerate(wins):
+        a2 = snap_back(a, cuts, 1.5)
+        b2 = a2 + (b - a)
+        fa = tl.GetStartFrame() + int(round(a2 * fps))
+        fb = tl.GetStartFrame() + int(round(b2 * fps))
+        _marker(tl, fa, "Fuchsia", "HOOK %d" % (n + 1), "score %.2f, %.1fs" % (sc, b2 - a2), fb - fa)
+        if _yes(v, "build", "no"):
+            new, got, want, skip = _rebuild_range(project, tl, fa, fb, "%s HOOK %d" % (tl.GetName(), n + 1))
+            built.append("%s (%d/%d clips)" % (new.GetName(), got, want))
+    project.SetCurrentTimeline(tl)
+    return "Marked %d hooks (%s)%s" % (len(wins), ", ".join("%.1f-%.1fs" % (a, b) for a, b, _ in wins),
+                                      ("; built " + ", ".join(built)) if built else "")
+
+
+def sf_split(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    t0 = tl.GetStartFrame()
+    total = (tl.GetEndFrame() - t0) / fps
+    cuts = [(c - t0) / fps for c in _cuts(tl)] if _yes(v, "snap") else []
+    parts = split_windows(total, _num(v, "length", 60), cuts, _num(v, "tol", 3))
+    built = []
+    for n, (a, b) in enumerate(parts):
+        fa, fb = t0 + int(round(a * fps)), t0 + int(round(b * fps))
+        _marker(tl, fa, "Sky", "PART %d" % (n + 1), "%.1f-%.1fs" % (a, b), fb - fa)
+        if _yes(v, "build"):
+            new, got, want, _ = _rebuild_range(project, tl, fa, fb, "%s PART %d" % (tl.GetName(), n + 1))
+            built.append("%s (%d/%d)" % (new.GetName(), got, want))
+    project.SetCurrentTimeline(tl)
+    return "%d parts: %s%s" % (len(parts), ", ".join("%.0f-%.0fs" % p for p in parts),
+                               ("; built " + ", ".join(built)) if built else "")
+
+
+SAFE_TRACK = "SAFE ZONE - disable before render"
+
+
+def sf_safe(v):
+    project, tl = kt._need_tl()
+    if (v.get("action") or "add").lower().startswith("r"):
+        gone = 0
+        for t in range((tl.GetTrackCount("video") or 0), 0, -1):
+            if "SAFE ZONE" in (tl.GetTrackName("video", t) or "").upper():
+                items = tl.GetItemListInTrack("video", t) or []
+                if items:
+                    tl.DeleteClips(items)
+                tl.DeleteTrack("video", t)
+                gone += 1
+        return "Removed %d safe-zone track(s)" % gone
+    plat = (v.get("platform") or "tiktok").lower().split()[0]
+    zone = SAFE_ZONES.get(plat)
+    if not zone:
+        raise RuntimeError("Platform must be one of %s" % ", ".join(SAFE_ZONES))
+    w, h = _tl_size(tl)
+    d = os.path.join(OUT, "guides")
+    os.makedirs(d, exist_ok=True)
+    png = os.path.join(d, "safe_%s_%dx%d.png" % (plat, w, h))
+    with open(png, "wb") as f:
+        f.write(png_bytes(w, h, safe_zone_rows(w, h, zone)))
+    pool = project.GetMediaPool()
+    clip = (_import(pool, [png], "Kinetic Guides") or [None])[0]
+    if not clip:
+        raise RuntimeError("Could not import %s" % png)
+    tl.AddTrack("video")
+    idx = tl.GetTrackCount("video")
+    tl.SetTrackName("video", idx, SAFE_TRACK)
+    start, end = tl.GetStartFrame(), tl.GetEndFrame()
+    pos = start
+    for _ in range(500):  # stills may be capped at their default length: keep appending until covered
+        got = pool.AppendToTimeline([{"mediaPoolItem": clip, "startFrame": 0, "endFrame": end - pos - 1,
+                                      "trackIndex": idx, "recordFrame": pos}]) or []
+        if not got or not got[0]:
+            break
+        pos = got[0].GetEnd()
+        if pos >= end:
+            break
+    return "Added %s guide on V%d '%s' (yellow box = safe area). Disable or remove it before rendering." % (
+        plat, idx, SAFE_TRACK)
+
+
+def sf_captions(v):
+    project, tl = kt._need_tl()
+    r = kt.R()
+    lang = (v.get("language") or "auto").strip().upper().replace(" ", "_")
+    s = {}
+    for key, const in (("SUBTITLE_LANGUAGE", "AUTO_CAPTION_" + lang),
+                       ("SUBTITLE_LINE_BREAK", "AUTO_CAPTION_LINE_DOUBLE" if _num(v, "lines", 1) >= 2 else "AUTO_CAPTION_LINE_SINGLE")):
+        k, c = getattr(r, key, None), getattr(r, const, None)
+        if k is not None and c is not None:
+            s[k] = c
+    for key, val in (("SUBTITLE_CHARS_PER_LINE", int(_num(v, "chars", 20))), ("SUBTITLE_GAP", int(_num(v, "gap", 0)))):
+        k = getattr(r, key, None)
+        if k is not None:
+            s[k] = val
+    if not tl.CreateSubtitlesFromAudio(s):
+        raise RuntimeError("Resolve could not create captions (Studio only; needs speech on an audio track)")
+    return "Captions added on a subtitle track. Style them in the Inspector (Track Style) or right-click the " \
+           "track > Convert Subtitles to Text+."
+
+
+# ---------------------------------------------------------------- Lyric video
+
+def ly_build(v):
+    import kinetic_dropset as ds
+    from kinetic_audio import analyze
+    project = kt._project()
+    pool = project.GetMediaPool()
+    song = (v.get("song") or "").strip().strip('"')
+    lyr = (v.get("lyrics") or "").strip().strip('"')
+    if not os.path.isfile(song):
+        raise RuntimeError("Pick the song file")
+    if not os.path.isfile(lyr):
+        raise RuntimeError("Pick a lyrics file (.lrc, .srt or plain .txt lines)")
+    a = analyze(song)
+    beats, dur = a["beats"], a["duration"]
+    with open(lyr, encoding="utf-8", errors="replace") as f:
+        lines = ds.parse_lyrics(f.read(), beats, _num(v, "first", 0.0), int(_num(v, "per", 4)))
+    style = (v.get("style") or "line").lower()
+    cues = lyric_cues(lines, style)
+    asp = v.get("aspect") or "16:9"
+    w, h = FORMATS.get(asp, FORMATS["16:9"])
+    name = os.path.splitext(os.path.basename(song))[0]
+    tl = pool.CreateEmptyTimeline(kt._unique(project, "Lyric Video - %s" % name))
+    if not tl:
+        raise RuntimeError("Could not create a timeline")
+    project.SetCurrentTimeline(tl)
+    _set_format(tl, w, h)
+    fps = kt._fps(tl)
+    base = tl.GetStartFrame()
+    end = int(round(dur * fps))
+    rng = random.Random(v.get("seed") or None)
+    bg = kt._dj_clips(pool, project, v.get("background") or "", "Lyric BG", "") if v.get("background") else []
+    segs = []
+    if bg:
+        every = max(1, int(_num(v, "every", 4)))
+        marks = sorted(set([0] + [int(round(t * fps)) for t in beats[every::every]] + [end]))
+        deck = []
+        for s, e in zip(marks, marks[1:]):
+            if e - s < 2:
+                continue
+            if not deck:
+                deck = bg[:]
+                rng.shuffle(deck)
+            c = deck.pop()
+            cf = _cfps(c, fps)
+            need = kt._src_len(e - s, fps, cf, True)
+            total = kt._frames_of(c)
+            need = min(need, total)
+            st = rng.randrange(0, max(1, total - need))
+            segs.append({"mediaPoolItem": c, "startFrame": st, "endFrame": st + need - 1, "mediaType": 1,
+                         "trackIndex": 1, "recordFrame": base + s})
+        _append(pool, tl, segs)
+        kt._close_gaps(tl, pool, segs)
+    s_clip = (_import(pool, [song], "Audio/Music") or [None])[0]
+    if s_clip:
+        pool.AppendToTimeline([{"mediaPoolItem": s_clip, "startFrame": 0, "endFrame": end - 1, "mediaType": 2,
+                                "trackIndex": 1, "recordFrame": base}])
+    out = _outdir(v, "lyrics")
+    srt_path = os.path.join(out, "%s_%s.srt" % (_safe(name), style.replace(" ", "_")))
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write(ds.srt(cues, 0.0, dur, fps))
+    mode = (v.get("titles") or "text+").lower()
+    made = 0
+    for ca, cb, text in cues:
+        fr = int(round(ca * fps))
+        if fr >= end:
+            continue
+        if mode.startswith("mark"):
+            made += _marker(tl, base + fr, "Cyan", text, text, int(round((cb - ca) * fps)))
+            continue
+        if mode.startswith("text"):
+            made += _lyric_title(tl, base + fr, fps, text, v, style)
+    note = ("Import %s with File > Import > Subtitle for exact timing." % srt_path) if not mode.startswith("sub") else \
+        ("Subtitles: File > Import > Subtitle > %s, then drag it onto the timeline." % srt_path)
+    return "Built '%s' (%s, %d background cuts, %d %s). %s" % (
+        tl.GetName(), style, len(segs), made, "titles" if mode.startswith("text") else "markers", note)
+
+
+def _lyric_title(tl, frame, fps, text, v, style):
+    """Text+ title at `frame` (inserted at the playhead, so each one ends where the next begins)."""
+    try:
+        tl.SetCurrentTimecode(kt._tc(tl, frame, fps))
+        it = tl.InsertFusionTitleIntoTimeline("Text+")
+        comp = it.GetFusionCompByIndex(1) if it else None
+        tool = comp.FindTool("Template") if comp else None
+        if not tool:
+            return 0
+        r, g, b = hex_rgb(v.get("color") or "FFFFFF")
+        y = 0.15 if style.startswith("lower") else {"top": 0.8, "center": 0.5, "bottom": 0.2}.get(
+            (v.get("pos") or "center").lower(), 0.5)
+        size = _num(v, "size", 0.09 if not style.startswith("word") else 0.16)
+        for key, val in (("StyledText", text.upper() if style.startswith("word") else text),
+                         ("Font", v.get("font") or "Arial"), ("Style", "Bold"), ("Size", size),
+                         ("Center", {1: 0.5, 2: y}), ("Red1", r), ("Green1", g), ("Blue1", b)):
+            try:
+                tool.SetInput(key, val)
+            except Exception:
+                pass
+        return 1
+    except Exception as e:
+        print("lyric title failed: %s" % e)
+        return 0
+
+
+# ---------------------------------------------------------------- Sound bed
+
+def sb_build(v):
+    import kinetic_extras as kx
+    import kinetic_dropset as ds
+    project, tl = kt._need_tl()
+    pool = project.GetMediaPool()
+    fps = kt._fps(tl)
+    t0 = tl.GetStartFrame()
+    total = (tl.GetEndFrame() - t0) / fps
+    lib = kx.SfxLibrary(v.get("sfx") or _hub_sfx())
+    if not lib:
+        raise RuntimeError("No SFX found - set the SFX folder(s) (';' between folders)")
+    cuts = [(c - t0) / fps for c in _cuts(tl)] if _yes(v, "cuts") else []
+    dmode = (v.get("drop") or "auto").strip().lower()
+    drop = None
+    if dmode == "auto":
+        f = _drop_frame(tl)
+        if f is not None:
+            drop = (f - t0) / fps
+        else:
+            env, src = _timeline_env(tl, 4)
+            if src is not None:
+                drop = ds.find_drop(env, 0.25)
+    elif dmode not in ("", "none", "no", "off"):
+        drop = _num(v, "drop", 0)
+    hits = [(f - t0) / fps for f, name, _ in _markers(tl)
+            if _yes(v, "markers") and name.strip().upper() not in ("DROP",) and not name.upper().startswith(("HOOK", "PART", "THUMB"))]
+    rng = random.Random(v.get("seed") or None)
+    ev = plan_sfx(cuts, drop, hits, total, _num(v, "density", 1.0), rng, _num(v, "lead", 0.25))
+    gain = _num(v, "gain", -6)
+    items = []
+    for t, cat, g, anchor in ev:
+        f = lib.pick(cat, rng)
+        if not f:
+            continue
+        d = min(kx.media_duration(f) or 1.0, 6.0 if cat == "riser" else 3.0)
+        start = t - d if anchor == "end" else t
+        if start < 0:
+            continue
+        items.append((f, start, d, g + gain))
+    if not items:
+        raise RuntimeError("Nothing to place (no cuts / drop / markers matched your SFX names)")
+    out = _outdir(v, "sfx_beds")
+    path = os.path.join(out, "%s_sfx_bed_%s.wav" % (_safe(tl.GetName()), time.strftime("%H%M%S")))
+    parts, batch = [], 24
+    for n in range(0, len(items), batch):
+        part = "%s.part%d.wav" % (path, n)
+        if kx._mix(items[n:n + batch], part, total, fps):
+            parts.append(part)
+    if not parts:
+        raise RuntimeError("ffmpeg could not mix the SFX")
+    if len(parts) == 1:
+        shutil.move(parts[0], path)
+    else:
+        kx._mix([(p, 0.0, total, 0) for p in parts], path, total, fps)
+        for p in parts:
+            os.remove(p)
+    clip = (_import(pool, [path], "Audio/SFX") or [None])[0]
+    if not clip:
+        return "Mixed %d SFX into %s (import it manually)" % (len(items), path)
+    project.SetCurrentTimeline(tl)
+    tl.AddTrack("audio", "stereo")
+    idx = tl.GetTrackCount("audio")
+    tl.SetTrackName("audio", idx, "SFX BED")
+    pool.AppendToTimeline([{"mediaPoolItem": clip, "mediaType": 2, "trackIndex": idx, "recordFrame": t0}])
+    counts = {}
+    for _, cat, _, _ in ev:
+        counts[cat] = counts.get(cat, 0) + 1
+    return "SFX bed on A%d: %d sounds (%s)%s -> %s" % (
+        idx, len(items), ", ".join("%d %s" % (n, c) for c, n in sorted(counts.items())),
+        "" if drop is None else ", drop at %.1fs" % drop, path)
+
+
+# ---------------------------------------------------------------- Color
+
+def co_look(v):
+    import kinetic_lut as kl
+    project, tl = kt._need_tl()
+    look = (v.get("look") or "teal_orange").strip().strip('"')
+    if os.path.isfile(look):
+        lut = look
+    elif look in kl.PALETTES:
+        lut = kl.lut_for(os.path.join(OUT, "luts"), look)
+    else:
+        raise RuntimeError("Look must be a .cube file or one of: %s" % ", ".join(sorted(kl.PALETTES)))
+    lut = _install_lut(lut)
+    tl = _maybe_dup(project, tl, v, "graded")
+    node = int(_num(v, "node", 1))
+    ok = bad = 0
+    for it in _scope_items(tl, v.get("scope")):
+        g = _graph(it)
+        try:
+            done = g.SetLUT(node, lut) if g else it.SetLUT(node, lut)
+        except Exception:
+            done = False
+        ok, bad = (ok + 1, bad) if done else (ok, bad + 1)
+    return "Look '%s' on %d clips in '%s'%s" % (os.path.basename(lut), ok, tl.GetName(),
+                                               (" (%d failed - is the node index right?)" % bad) if bad else "")
+
+
+def co_match(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    tl = _maybe_dup(project, tl, v, "matched")
+    items = _scope_items(tl, v.get("scope"))
+    ref_item = tl.GetCurrentVideoItem() if (v.get("ref") or "current").lower().startswith("c") else None
+    ref_item = ref_item if ref_item and ref_item.GetMediaPoolItem() else (items[0] if items else None)
+    if not ref_item:
+        raise RuntimeError("No clips to match")
+
+    def mean(it):
+        path, a, d = _src_secs(it, fps)
+        return _mean_rgb(_grab_one(path, a + d / 2, 32, 18)) if path and os.path.isfile(path) else None
+
+    ref = mean(ref_item)
+    if not ref:
+        raise RuntimeError("Could not read the reference clip")
+    node = int(_num(v, "node", 1))
+    n = 0
+    for it in items:
+        if it.GetUniqueId() == ref_item.GetUniqueId():
+            continue
+        cur = mean(it)
+        if not cur:
+            continue
+        sl = cdl_slope(ref, cur)
+        if it.SetCDL({"NodeIndex": str(node), "Slope": "%g %g %g" % sl, "Offset": "0 0 0", "Power": "1 1 1",
+                      "Saturation": "1"}):
+            n += 1
+    return "Matched %d clips to '%s' (CDL slope on node %d) in '%s'" % (n, ref_item.GetName(), node, tl.GetName())
+
+
+def co_drx(v):
+    project, tl = kt._need_tl()
+    path = (v.get("drx") or "").strip().strip('"')
+    if not os.path.isfile(path):
+        raise RuntimeError("Pick a .drx grade file (Color page > Gallery > right-click a still > Export)")
+    tl = _maybe_dup(project, tl, v, "graded")
+    mode = {"no keyframes": 0, "source": 1, "timecode": 2}.get((v.get("mode") or "no keyframes").lower(), 0)
+    n = 0
+    for it in _scope_items(tl, v.get("scope")):
+        g = _graph(it)
+        if g and g.ApplyGradeFromDRX(path, mode):
+            n += 1
+    return "Applied %s to %d clips in '%s'" % (os.path.basename(path), n, tl.GetName())
+
+
+def co_copy(v):
+    project, tl = kt._need_tl()
+    src = tl.GetCurrentVideoItem()
+    if not src:
+        raise RuntimeError("Park the playhead on the clip whose grade you want to copy")
+    targets = [i for i in _scope_items(tl, v.get("scope")) if i.GetUniqueId() != src.GetUniqueId()]
+    if not targets:
+        return "No other clips"
+    ok = src.CopyGrades(targets)
+    return "Copied the grade of '%s' to %d clips%s" % (src.GetName(), len(targets), "" if ok else " (Resolve said no)")
+
+
+def co_reset(v):
+    project, tl = kt._need_tl()
+    if not _yes(v, "confirm", "no"):
+        return "This removes grades. Type yes in 'Really reset' to go ahead."
+    n = 0
+    for it in _scope_items(tl, v.get("scope")):
+        g = _graph(it)
+        if g and g.ResetAllGrades():
+            n += 1
+    return "Reset grades on %d clips" % n
+
+
+# ---------------------------------------------------------------- Workflow
+
+def wf_bins(v):
+    pool = kt._project().GetMediaPool()
+    made = [p for p in (v.get("bins") or BINS).split(";") if p.strip() and _bin(pool, p.strip())]
+    return "Bins ready: %s" % ", ".join(made)
+
+
+def wf_formats(v):
+    project, tl = kt._need_tl()
+    made = []
+    for asp in [a.strip() for a in (v.get("formats") or "9:16;4:5;1:1").replace(",", ";").split(";") if a.strip()]:
+        if asp not in FORMATS:
+            continue
+        w, h = FORMATS[asp]
+        dup = tl.DuplicateTimeline(kt._unique(project, "%s %s" % (tl.GetName(), asp.replace(":", "x"))))
+        if dup:
+            _set_format(dup, w, h, v.get("fit") or "scaleToCrop")
+            made.append(dup.GetName())
+    project.SetCurrentTimeline(tl)
+    return "Created %s" % (", ".join(made) or "nothing (formats: %s)" % ", ".join(FORMATS))
+
+
+def wf_presets(v):
+    project = kt._project()
+    codecs = project.GetRenderCodecs("mp4") or {}
+    names = list(codecs.values())
+    done = []
+    for name, (w, h, codec) in PRESETS.items():
+        c = codec if codec in names else next((x for x in names if codec[-3:] in x), codec)
+        project.SetCurrentRenderFormatAndCodec("mp4", c)
+        project.SetRenderSettings({"FormatWidth": w, "FormatHeight": h, "ExportVideo": True, "ExportAudio": True})
+        if name in (project.GetRenderPresetList() or []):
+            project.DeleteRenderPreset(name)
+        if project.SaveAsNewRenderPreset(name):
+            done.append(name)
+    return "Saved render presets: %s" % (", ".join(done) or "none")
+
+
+def wf_queue(v):
+    project = kt._project()
+    preset = v.get("preset") or "KS Vertical 1080x1920"
+    pat = v.get("timelines") or ""
+    tls = [project.GetTimelineByIndex(i) for i in range(1, (project.GetTimelineCount() or 0) + 1)]
+    tls = [t for t in tls if match_any(t.GetName(), pat)] if pat else [project.GetCurrentTimeline()]
+    out = _outdir(v, "renders")
+    jobs = []
+    for t in [t for t in tls if t]:
+        project.SetCurrentTimeline(t)
+        if not project.LoadRenderPreset(preset):
+            raise RuntimeError("No render preset '%s' - run 'Save render presets' first" % preset)
+        w, h = _tl_size(t)
+        project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": out, "CustomName": _safe(t.GetName()),
+                                   "FormatWidth": w, "FormatHeight": h})
+        j = project.AddRenderJob()
+        if j:
+            jobs.append(j)
+    if jobs and _yes(v, "start", "no"):
+        project.StartRendering(jobs)
+    return "Queued %d render job(s) with '%s' -> %s" % (len(jobs), preset, out)
+
+
+def wf_backup(v):
+    pm = kt.R().GetProjectManager()
+    project = pm.GetCurrentProject()
+    pm.SaveProject()
+    d = (v.get("out") or "").strip() or os.path.join(os.path.expanduser("~"), "Movies", "Kinetic Backups")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "%s_%s.drp" % (_safe(project.GetName()), time.strftime("%Y%m%d_%H%M%S")))
+    if not pm.ExportProject(project.GetName(), path, _yes(v, "stills")):
+        raise RuntimeError("Resolve could not export the project")
+    return "Backed up to %s" % path
+
+
+def _empty_bins(folder, out):
+    for sub in folder.GetSubFolderList() or []:
+        _empty_bins(sub, out)
+        if not (sub.GetClipList() or []) and all(s in out for s in sub.GetSubFolderList() or []):
+            out.append(sub)
+    return out
+
+
+def wf_cleanup(v):
+    project = kt._project()
+    pool = project.GetMediaPool()
+    cur = project.GetCurrentTimeline()
+    tls = [project.GetTimelineByIndex(i) for i in range(1, (project.GetTimelineCount() or 0) + 1)]
+    doomed = [t for t in tls if t and match_any(t.GetName(), v.get("pattern") or "zz*;t_*")]
+    empties = _empty_bins(pool.GetRootFolder(), []) if _yes(v, "bins", "no") else []
+    names = ", ".join(t.GetName() for t in doomed[:30]) + (" ..." if len(doomed) > 30 else "")
+    if not _yes(v, "confirm", "no"):
+        return "Would delete %d timeline(s): %s%s. Type yes in 'Really delete' to go ahead." % (
+            len(doomed), names or "-", ("; and %d empty bins" % len(empties)) if empties else "")
+    if cur and any(t.GetUniqueId() == cur.GetUniqueId() for t in doomed):
+        keep = next((t for t in tls if t and all(t.GetUniqueId() != d.GetUniqueId() for d in doomed)), None)
+        if keep:
+            project.SetCurrentTimeline(keep)
+    ok = pool.DeleteTimelines(doomed) if doomed else True
+    if empties:
+        pool.DeleteFolders(empties)
+    return "Deleted %d timeline(s)%s%s" % (len(doomed), ("; %d empty bins" % len(empties)) if empties else "",
+                                          "" if ok else " (Resolve reported a problem)")
+
+
+# ---------------------------------------------------------------- Preflight
+
+_FONTS = {}
+
+
+def installed_fonts(dirs=None):
+    if _FONTS.get("set") is not None and dirs is None:
+        return _FONTS["set"]
+    names = set()
+    for d in dirs or FONT_DIRS:
+        if not d or not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in files:
+                if fn.lower().endswith((".ttf", ".otf", ".ttc", ".dfont")):
+                    try:
+                        names |= font_names(os.path.join(root, fn))
+                    except Exception:
+                        pass
+    if dirs is None:
+        _FONTS["set"] = names
+    return names
+
+
+def pf_check(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    t0, t1 = tl.GetStartFrame(), tl.GetEndFrame()
+    tw, th = _tl_size(tl)
+    minf = int(_num(v, "minframes", 2))
+    probs = []
+    offline, small, fps_off = set(), set(), {}
+    missing = {}
+    fonts = installed_fonts() if _yes(v, "fonts") else None
+    for kind in ("video", "audio"):
+        for t in range(1, (tl.GetTrackCount(kind) or 0) + 1):
+            tag = "%s%d" % (kind[0].upper(), t)
+            enabled = tl.GetIsTrackEnabled(kind, t)
+            name = tl.GetTrackName(kind, t) or ""
+            if kind == "video" and "SAFE ZONE" in name.upper() and enabled:
+                probs.append((None, "safe zone", "%s '%s' is still enabled - disable it before rendering" % (tag, name)))
+            elif not enabled:
+                probs.append((None, "track off", "%s is disabled" % tag))
+            items = tl.GetItemListInTrack(kind, t) or []
+            for it in items:
+                s, d = it.GetStart(), it.GetDuration()
+                en = getattr(it, "GetClipEnabled", None)
+                if callable(en) and en() is False:
+                    probs.append((s, "clip off", "%s: '%s' is disabled" % (tag, it.GetName())))
+                if kind == "video" and d < minf:
+                    probs.append((s, "flash frame", "%s: '%s' is only %d frame(s)" % (tag, it.GetName(), d)))
+                mpi = it.GetMediaPoolItem()
+                if mpi:
+                    p = mpi.GetClipProperty("File Path") or ""
+                    if p and not os.path.exists(p) and p not in offline:
+                        offline.add(p)
+                        probs.append((s, "offline", "Missing media: %s" % p))
+                    if kind == "video" and p:
+                        cf = _cfps(mpi, fps)
+                        if abs(cf - fps) > 0.02:
+                            fps_off[round(cf, 3)] = fps_off.get(round(cf, 3), 0) + 1
+                        sw, sh = _res(mpi)
+                        if sw and sh and max(tw / float(sw), th / float(sh)) > 1.05 and p not in small:
+                            small.add(p)
+                            probs.append((s, "upscaled", "%s is %dx%d, upscaled to %dx%d" % (os.path.basename(p), sw, sh, tw, th)))
+                elif kind == "video" and fonts is not None:
+                    n = it.GetFusionCompCount() if callable(getattr(it, "GetFusionCompCount", None)) else 0
+                    for ci in range(1, (n or 0) + 1):
+                        comp = it.GetFusionCompByIndex(ci)
+                        tools = comp.GetToolList(False, "TextPlus") if comp else None
+                        for tool in (tools.values() if isinstance(tools, dict) else tools or []):
+                            f = tool.GetInput("Font") or ""
+                            if f and f.strip().lower() not in fonts:
+                                missing.setdefault(f, []).append(s)
+            if kind == "video" and t == 1:
+                for a, b in find_gaps([(i.GetStart(), i.GetEnd()) for i in items], t0, t1):
+                    probs.append((a, "gap", "Gap on V1: %d frame(s) at %s" % (b - a, kt._tc(tl, a, fps))))
+    for f, where in missing.items():
+        probs.append((where[0], "font", "Font '%s' is not installed (%d title(s)) - install it or change it" % (f, len(where))))
+    for cf, n in fps_off.items():
+        probs.append((None, "fps", "%d clip(s) at %g fps in a %g fps timeline" % (n, cf, fps)))
+    if _yes(v, "black", "no"):
+        for it in kt._video_items(tl, 1):
+            path, a, d = _src_secs(it, fps)
+            if not path or not os.path.isfile(path):
+                continue
+            _, _, err = _ff(["ffmpeg", "-v", "info", "-ss", "%.3f" % a, "-t", "%.3f" % d, "-i", path, "-an",
+                             "-vf", "scale=160:-2,blackdetect=d=0.04:pix_th=0.06", "-f", "null", "-"])
+            for line in err.splitlines():
+                if "black_start:" in line:
+                    try:
+                        bs = float(line.split("black_start:")[1].split()[0])
+                    except (IndexError, ValueError):
+                        continue
+                    probs.append((it.GetStart() + int(bs * fps), "black", "Black frames in '%s'" % it.GetName()))
+    marked = 0
+    if _yes(v, "markers"):
+        for f, kind, text in probs:
+            if f is not None and marked < 300 and _marker(tl, f, "Red", "PREFLIGHT " + kind, text):
+                marked += 1
+    out = _outdir(v, "preflight")
+    rep = os.path.join(out, "%s_%s.txt" % (_safe(tl.GetName()), time.strftime("%Y%m%d_%H%M%S")))
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write("Preflight: %s (%dx%d @ %g fps)\n\n" % (tl.GetName(), tw, th, fps))
+        for fr, kind, text in probs:
+            f.write("%-12s %-12s %s\n" % (kt._tc(tl, fr, fps) if fr is not None else "-", kind, text))
+        if not probs:
+            f.write("No problems found.\n")
+    counts = {}
+    for _, kind, _ in probs:
+        counts[kind] = counts.get(kind, 0) + 1
+    head = "Preflight OK - nothing found" if not probs else "Preflight: " + ", ".join(
+        "%d %s" % (n, k) for k, n in sorted(counts.items()))
+    return "%s. %d red markers. Report: %s" % (head, marked, rep)
+
+
+# ---------------------------------------------------------------- UI
+
+TABS = [
+    ("Thumbnail", [
+        ("th_find", "Find best frames", "Scores frames on V1 (sharp, colourful, well exposed), saves the best as PNGs + a contact sheet, and marks them.",
+         [("count", "How many", "8"), ("step", "Sample every (sec)", "1"), ("gap", "Min seconds apart", "3"),
+          ("punch", "Punch up contrast/colour (yes/no)", "yes"), ("markers", "Add THUMB markers (yes/no)", "yes"),
+          ("track", "Video track", "1"), ("out", "Output folder (blank = repo/out)", "")], th_find),
+        ("th_build", "Build thumbnail timeline", "Puts the stills on a 16:9 and/or 9:16 timeline with your title burned in (edit it on the Fusion page).",
+         [("stills", "Stills folder", ""), ("aspect", "Aspect: 16:9 / 9:16 / both", "16:9"), ("title", "Title text", ""),
+          ("sub", "Subtitle (optional)", ""), ("font", "Font", "Arial"), ("size", "Size (0.05-0.3)", "0.12"),
+          ("color", "Colour hex", "FFFFFF"), ("pos", "Position: top / center / bottom", "bottom")], th_build),
+        ("th_export", "Export thumbnails", "Exports the middle frame of every clip on the current timeline as a still.",
+         [("format", "Format: png / jpg / tif", "png"), ("out", "Output folder (blank = repo/out)", "")], th_export),
+    ]),
+    ("Short form", [
+        ("sf_reframe", "Reframe to vertical", "Duplicates the timeline at 9:16 (or 4:5 / 1:1). smart = Resolve Smart Reframe, subject = pan to the busiest area, center = plain crop.",
+         [("aspect", "Aspect: 9:16 / 4:5 / 1:1", "9:16"), ("method", "Method: smart / subject / center", "smart")], sf_reframe),
+        ("sf_hooks", "Find hooks", "Marks the loudest / busiest moments (with a jump at the start) as HOOK markers; optionally builds a timeline per hook.",
+         [("length", "Hook length (sec)", "15"), ("count", "How many", "3"), ("build", "Build timelines (yes/no)", "no")], sf_hooks),
+        ("sf_split", "Split into parts", "Cuts a long timeline into parts (Shorts/TikTok limits), ending on a cut when one is close.",
+         [("length", "Max part length (sec)", "60"), ("snap", "End on a cut (yes/no)", "yes"),
+          ("tol", "Look back for a cut (sec)", "3"), ("build", "Build timelines (yes/no)", "yes")], sf_split),
+        ("sf_safe", "Safe-zone guide", "Adds a red/yellow overlay showing where the app UI covers the video, on its own top track.",
+         [("platform", "Platform: tiktok / reels / shorts", "tiktok"), ("action", "add / remove", "add")], sf_safe),
+        ("sf_captions", "Auto captions", "Resolve Studio speech-to-text onto a subtitle track, short lines for vertical video.",
+         [("language", "Language (auto / english / spanish ...)", "auto"), ("chars", "Characters per line", "20"),
+          ("lines", "Lines (1 / 2)", "1"), ("gap", "Gap between captions (frames)", "0")], sf_captions),
+    ]),
+    ("Lyric video", [
+        ("ly_build", "Build lyric video", "New timeline: song on A1, background clips cut on the beat, lyrics as Text+ titles (plus an SRT for exact timing).",
+         [("song", "Song file", ""), ("lyrics", "Lyrics file (.lrc / .srt / .txt)", ""),
+          ("background", "Background clips: folder, bin:Name or selected", ""),
+          ("style", "Style: line / karaoke / word pop / lower third", "line"), ("titles", "Text as: text+ / markers / subtitles", "text+"),
+          ("aspect", "Aspect: 16:9 / 9:16 / 4:5 / 1:1", "16:9"), ("font", "Font", "Arial"), ("size", "Size (blank = auto)", ""),
+          ("color", "Colour hex", "FFFFFF"), ("pos", "Position: top / center / bottom", "center"),
+          ("every", "Cut every N beats", "4"), ("per", "Plain .txt: beats per line", "4"),
+          ("first", "Plain .txt: first line at (sec)", "0"), ("seed", "Seed (blank = random)", "")], ly_build),
+    ]),
+    ("Sound bed", [
+        ("sb_build", "Build SFX bed", "Riser into the drop, impact on it, whooshes into cuts, hits on your markers - mixed to one WAV on a new 'SFX BED' track.",
+         [("sfx", "SFX folders (blank = hub folders)", ""), ("cuts", "Whooshes on cuts (yes/no)", "yes"),
+          ("drop", "Drop: auto / none / seconds", "auto"), ("markers", "Hits on markers (yes/no)", "yes"),
+          ("density", "Density (0.5 sparse - 2 busy)", "1"), ("gain", "Bed level (dB)", "-6"),
+          ("lead", "Whoosh lead-in (sec)", "0.25"), ("seed", "Seed (blank = random)", "")], sb_build),
+    ]),
+    ("Color", [
+        ("co_look", "Apply a look", "Puts a LUT (kinetic palette or your .cube) on a node of every clip in the scope.",
+         [("look", "Look: palette name or .cube path", "teal_orange"), ("scope", "Scope: all / before drop / after drop / track N", "all"),
+          ("node", "Node", "1"), ("dup", "Work on a copy of the timeline (yes/no)", "yes")], co_look),
+        ("co_match", "Match shots", "Balances every clip to a reference (the clip under the playhead) with a CDL slope - a quick white balance + exposure match.",
+         [("ref", "Reference: current / first", "current"), ("scope", "Scope: all / before drop / after drop / track N", "all"),
+          ("node", "Node", "1"), ("dup", "Work on a copy of the timeline (yes/no)", "yes")], co_match),
+        ("co_drx", "Apply DRX grade", "Applies an exported still/grade (.drx) to every clip in the scope.",
+         [("drx", ".drx file", ""), ("mode", "Keyframes: no keyframes / source / timecode", "no keyframes"),
+          ("scope", "Scope", "all"), ("dup", "Work on a copy of the timeline (yes/no)", "yes")], co_drx),
+        ("co_copy", "Copy grade to all", "Copies the grade of the clip under the playhead to every clip in the scope.",
+         [("scope", "Scope", "all")], co_copy),
+        ("co_reset", "Reset grades", "Removes all grades from the clips in the scope.",
+         [("scope", "Scope", "all"), ("confirm", "Really reset (yes/no)", "no")], co_reset),
+    ]),
+    ("Workflow", [
+        ("wf_bins", "Set up bins", "Creates a standard media pool bin structure (A/B makes a nested bin).",
+         [("bins", "Bins (';' separated)", BINS)], wf_bins),
+        ("wf_formats", "Format timelines", "Duplicates the current timeline in other aspect ratios (filled + centre-cropped).",
+         [("formats", "Formats (; separated)", "9:16;4:5;1:1"), ("fit", "Fit: scaleToCrop / scaleToFit", "scaleToCrop")], wf_formats),
+        ("wf_presets", "Save render presets", "Saves 'KS ...' H.264/H.265 MP4 presets: YouTube 1080p/4K, Vertical 1080x1920, Instagram 4:5, Square.",
+         [], wf_presets),
+        ("wf_queue", "Queue renders", "Adds render jobs for the current timeline (or every timeline matching the pattern) with a KS preset.",
+         [("preset", "Preset", "KS Vertical 1080x1920"), ("timelines", "Timelines pattern (blank = current, e.g. *9x16*)", ""),
+          ("out", "Output folder (blank = repo/out)", ""), ("start", "Start rendering (yes/no)", "no")], wf_queue),
+        ("wf_backup", "Back up project", "Saves, then exports the project as a dated .drp.",
+         [("out", "Folder (blank = ~/Movies/Kinetic Backups)", ""), ("stills", "Include stills + LUTs (yes/no)", "yes")], wf_backup),
+        ("wf_cleanup", "Clean up timelines", "Deletes timelines whose names match the pattern. Run once to preview, then type yes to delete.",
+         [("pattern", "Name pattern (; separated, * wildcard)", "zz*;t_*"), ("bins", "Also delete empty bins (yes/no)", "no"),
+          ("confirm", "Really delete (yes/no)", "no")], wf_cleanup),
+    ]),
+    ("Preflight", [
+        ("pf_check", "Check timeline", "Offline media, missing fonts in titles, gaps, flash frames, disabled clips/tracks, fps/size mismatches, safe-zone track left on.",
+         [("markers", "Red markers at problems (yes/no)", "yes"), ("fonts", "Check fonts (yes/no)", "yes"),
+          ("minframes", "Flash frame = shorter than (frames)", "2"), ("black", "Scan for black frames - slow (yes/no)", "no"),
+          ("out", "Report folder (blank = repo/out)", "")], pf_check),
+    ]),
+]
+ACTIONS = {a[0]: a for _, acts in TABS for a in acts}
+
+
+def _remember(akey, field, value):
+    data = kt._load()
+    s = data.setdefault("social", {})
+    s.setdefault(akey, {})[field] = value
+    with open(kt.CFG, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+
+
+def run_action(akey, vals):
+    """Run one suite action outside the UI (also used by tests / external scripting)."""
+    return ACTIONS[akey][4](vals)
+
+
+def _rows(ui, akey, fields, saved, cols=2):
+    cells = []
+    for k, label, default in fields:
+        cells.append(ui.VGroup({"Spacing": 0, "Weight": 1}, [
+            ui.Label({"Text": label, "Weight": 0, "MaximumSize": [4000, 18]}),
+            ui.LineEdit({"ID": "f_%s_%s" % (akey, k), "Text": saved.get(k, default), "Weight": 0,
+                         "MaximumSize": [4000, 26]})]))
+    return [ui.HGroup({"Spacing": 8, "Weight": 0}, cells[i:i + cols]) for i in range(0, len(cells), cols)]
+
+
+def run_suite():
+    ui = kt._env["fusion"].UIManager
+    disp = kt._env["bmd"].UIDispatcher(ui)
+    saved = kt._load().get("social", {})
+    if not (saved.get("th_build") or {}).get("stills"):
+        saved.setdefault("th_build", {})["stills"] = os.path.join(OUT, "thumbnails")
+    if not (saved.get("sb_build") or {}).get("sfx"):
+        saved.setdefault("sb_build", {})["sfx"] = _hub_sfx()
+    pages = []
+    for ti, (tab, acts) in enumerate(TABS):
+        sub = [ui.VGroup({"Spacing": 4}, _rows(ui, a[0], a[3], saved.get(a[0], {})) +
+                         [ui.Label({"Text": "", "Weight": 1})]) for a in acts]
+        pages.append(ui.VGroup({"Spacing": 4}, [
+            ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Action", "Weight": 0}), ui.ComboBox({"ID": "act_%d" % ti})]),
+            ui.Label({"ID": "about_%d" % ti, "Text": "", "WordWrap": True, "Weight": 0}),
+            ui.Stack({"ID": "st_%d" % ti, "Weight": 1}, sub)]))
+    win = disp.AddWindow({"ID": "kt_social", "WindowTitle": "KINETIC - Social Suite", "StyleSheet": kt.CSS,
+                          "Geometry": [140, 60, 820, 600]}, [
+        ui.VGroup({"Spacing": 6}, [
+            ui.Label({"ObjectName": "title", "Text": "SOCIAL SUITE", "Weight": 0}),
+            ui.TabBar({"ID": "tabs", "Weight": 0}),
+            ui.Stack({"ID": "pages", "Weight": 1}, pages),
+            ui.Button({"ID": "go", "Text": "RUN", "Weight": 0}),
+            ui.Label({"ID": "status", "Text": "Pick a tab and an action.", "WordWrap": True, "Weight": 0,
+                      "MinimumSize": [200, 54]})])])
+    items = win.GetItems()
+    for ti, (tab, acts) in enumerate(TABS):
+        items["tabs"].AddTab(tab)
+        items["act_%d" % ti].AddItems([a[1] for a in acts])
+        items["act_%d" % ti].CurrentIndex = min(len(acts) - 1, int(saved.get("_act_%d" % ti, 0)))
+
+    def show(ti):
+        idx = items["act_%d" % ti].CurrentIndex
+        items["st_%d" % ti].CurrentIndex = idx
+        items["about_%d" % ti].Text = TABS[ti][1][idx][2]
+
+    def on_tab(ev):
+        items["pages"].CurrentIndex = ev["Index"]
+        show(ev["Index"])
+
+    def go(ev):
+        ti = items["pages"].CurrentIndex
+        ai = items["act_%d" % ti].CurrentIndex
+        akey, label, _, fields, fn = TABS[ti][1][ai]
+        vals = {k: items["f_%s_%s" % (akey, k)].Text.strip() for k, _, _ in fields}
+        data = kt._load()
+        s = data.setdefault("social", {})
+        s[akey] = vals
+        s["_tab"], s["_act_%d" % ti] = ti, ai
+        with open(kt.CFG, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        items["status"].Text = "Working on '%s'... (Workspace > Console shows progress)" % label
+        try:
+            items["status"].Text = fn(vals)
+        except Exception as e:  # shown to the user instead of a silent failure
+            items["status"].Text = "Error: %s" % e
+        print(items["status"].Text)
+        if akey == "th_find":  # the stills folder for the next step
+            items["f_th_build_stills"].Text = kt._load().get("social", {}).get("th_build", {}).get("stills", "")
+
+    win.On.tabs.CurrentChanged = on_tab
+    for ti in range(len(TABS)):
+        win.On["act_%d" % ti].CurrentIndexChanged = (lambda t: (lambda ev: show(t)))(ti)
+    win.On.go.Clicked = go
+    win.On.kt_social.Close = lambda ev: disp.ExitLoop()
+    start = min(len(TABS) - 1, int(saved.get("_tab", 0)))
+    items["tabs"].CurrentIndex = start
+    items["pages"].CurrentIndex = start
+    for ti in range(len(TABS)):
+        show(ti)
+    win.Show()
+    disp.RunLoop()
+    win.Hide()

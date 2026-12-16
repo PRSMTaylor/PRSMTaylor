@@ -79,6 +79,22 @@ Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **K
 
 The engine is plain Python (stdlib) and works on macOS. On the Mac: install Python 3 and ffmpeg (`brew install python ffmpeg`), copy or clone this folder, run `python3 kinetic_tools.py install` (installs the hub and tools into ~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Edit), set Resolve > Preferences > System > General > External scripting using = Local, and restart Resolve. Pick the Mac paths for song/footage/SFX folders in the hub (the Windows paths from the PC won't exist).
 
+## Social Suite
+
+**Workspace > Scripts > Edit > Kinetic - Social Suite** opens one window with a tab per area. Pick an action from the drop-down, fill in its fields and press **RUN**. Your settings are remembered. Actions that change grades or clips work on a copy of the timeline by default. Anything that deletes data asks you to type `yes` first.
+
+| Tab | Actions |
+|---|---|
+| Thumbnail | **Find best frames**: scores V1 for sharp, colourful, well-exposed frames, then saves PNGs and a contact sheet and adds THUMB markers. **Build thumbnail timeline**: 16:9 and/or 9:16 with a Text+ title you can edit on the Fusion page. **Export thumbnails**: one still per clip. |
+| Short form | **Reframe to vertical**: Smart Reframe, a subject pan, or a centre crop. **Find hooks**: HOOK markers plus an optional timeline per hook. **Split into parts**: ends on a cut when one is close. **Safe-zone guide**: TikTok, Reels or Shorts overlay on its own track. **Auto captions**: Studio speech-to-text. |
+| Lyric video | Song on A1, background clips cut on the beat, lyrics as Text+ titles, markers or subtitles. Styles: line, karaoke, word pop, lower third. Also writes an SRT. |
+| Sound bed | Riser into the drop, impact on it, whooshes into cuts and hits on your markers, using your hub SFX folders. Mixed to one WAV on an "SFX BED" track. |
+| Color | Apply a kinetic palette or a .cube LUT, match shots to the clip under the playhead (CDL), apply a .drx, copy the grade to all, or reset. Scope: all, before or after the drop, or a single track. |
+| Workflow | Standard bins, other-aspect timelines, "KS ..." H.264/H.265 render presets, render queue, dated .drp backup to `~/Movies/Kinetic Backups`, and timeline cleanup (preview first). |
+| Preflight | Offline media, Text+ fonts that aren't installed, V1 gaps, flash frames, disabled clips and tracks, fps and size mismatches, a safe-zone track left on, and an optional black-frame scan. Adds red markers and writes a report. |
+
+Text is drawn with Fusion Text+ because Homebrew ffmpeg has no drawtext. The default font is Arial because Resolve on the Mac doesn't bundle Open Sans.
+
 ## DJ Drop template
 
 Drop your song, apartment-DJ clips, stage/festival clips and lyrics into `templates/dj_drop/{song,apartment,stage,lyrics}` and run `Kinetic - DJ Drop Template` in Resolve. It auto-detects the drop (or type it), plays apartment clips until the drop on beat-locked cuts, then fast stage cuts, and adds DROP/lyric markers, Text+ titles and a `timeline_lyrics.srt`. Unverified inside Resolve (title insertion and song trimming are best-effort).

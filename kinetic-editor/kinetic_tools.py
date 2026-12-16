@@ -998,7 +998,10 @@ def install():
                 'kt.env(resolve, fusion, bmd)  # noqa: F821\nkt.run("%s")\n') % (HERE, key)
         with open(os.path.join(dest, "Kinetic - %s.py" % title), "w", encoding="utf-8") as f:
             f.write(code)
-    print("Installed the hub + %d tools into %s" % (len(TOOLS), dest))
+    with open(os.path.join(dest, "Kinetic - Social Suite.py"), "w", encoding="utf-8") as f:
+        f.write('import sys\nsys.path.insert(0, r"%s")\nimport kinetic_tools as kt\n'
+                'kt.env(resolve, fusion, bmd)  # noqa: F821\nimport kinetic_social\nkinetic_social.run_suite()\n' % HERE)
+    print("Installed the hub + %d tools + the Social Suite into %s" % (len(TOOLS), dest))
 
 
 if __name__ == "__main__":
