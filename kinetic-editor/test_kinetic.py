@@ -455,6 +455,29 @@ class SocialSuiteTest(unittest.TestCase):
         edges = [s[0] for s in ks.bounce_slots(0, 60, 6.2)]
         self.assertEqual(edges[:4], [0, 6, 12, 19])  # beat-locked float step doesn't drift
 
+    def test_wiggle_slots_and_order(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.wiggle_order(3), [0, 1, 2, 1])
+        self.assertEqual(ks.wiggle_slots(0, 10, 3, 2), [(0, 3, 0), (3, 6, 1), (6, 9, 0), (9, 10, 1)])
+        self.assertEqual([s[2] for s in ks.wiggle_slots(0, 40, 4, 4)], [0, 1, 2, 3, 2, 1, 0, 1, 2, 3])
+
+    def test_match_shift_finds_pivot(self):
+        import random
+        import kinetic_social as ks
+        rnd = random.Random(7)
+        w, h = 120, 80
+        a = bytes(rnd.randrange(256) for _ in range(w * h))
+        b = bytearray(w * h)
+        for y in range(h):
+            for x in range(w):
+                sx, sy = x - 5, y + 3  # content moves right 5, up 3
+                b[y * w + x] = a[sy * w + sx] if 0 <= sx < w and 0 <= sy < h else 0
+        dx, dy = ks.match_shift(a, bytes(b), w, h, 60, 40, 12, 8)
+        self.assertAlmostEqual(dx, 5, delta=0.3)
+        self.assertAlmostEqual(dy, -3, delta=0.3)
+        self.assertAlmostEqual(ks.fit_scale(1920, 1080, 3840, 2160), 0.5)
+        self.assertAlmostEqual(ks.fit_scale(1080, 1350, 3840, 2160, "scaleToCrop"), 1350 / 2160.0)
+
 
 if __name__ == "__main__":
     unittest.main()

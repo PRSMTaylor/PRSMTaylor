@@ -39,6 +39,36 @@ def src_frames(tl_frames, r):
     return n
 
 
+def fit_slots(slots, r):
+    """Slots [(lo, hi, ...)] made back to back with lengths Resolve can actually place (on a 1.25 ratio no
+    piece can be 4 frames long). Each slot keeps its extras and gains the source frame count:
+    [(lo, hi, ..., src_frames)]. Edges stay as close to the ideal ones as possible, so the beat doesn't drift."""
+    out = []
+    if not slots:
+        return out
+    cur, end = slots[0][0], slots[-1][1]
+    for k, s in enumerate(slots):
+        target = end if k == len(slots) - 1 else s[1]
+        best = None
+        for n in range(1, max(2, int((target - cur) / r) + 3)):
+            e = cur + timeline_frames(n, r)
+            if e <= cur:
+                continue
+            key = (abs(e - target), e > target)
+            if best is None or key < best[0]:
+                best = (key, n, e)
+        if best is None or (k == len(slots) - 1 and best[2] > end and best[1] > 1):
+            n = src_frames(max(1, end - cur), r)
+            best = (None, n, cur + timeline_frames(n, r))
+        if best[2] <= cur:
+            break
+        out.append((cur, best[2]) + tuple(s[2:]) + (best[1],))
+        cur = best[2]
+        if cur >= end:
+            break
+    return out
+
+
 def end_exclusive(project, pool, infos):
     """True when this Resolve treats endFrame as exclusive. Probed once on a throwaway timeline."""
     global _EXCLUSIVE

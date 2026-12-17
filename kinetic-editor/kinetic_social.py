@@ -6,6 +6,7 @@ CDL matching, font names, PNG overlays, word timings) are plain functions so the
 """
 import fnmatch
 import json
+import math
 import os
 import random
 import shutil
@@ -434,6 +435,79 @@ def bounce_slots(a, b, step, advance=0):
         else:
             out.append((lo, hi, org + fl - (hi - lo), True))
     return out
+
+
+def wiggle_order(views):
+    """View order for wiggle 3D: 2 -> A B, 3 -> A B C B, 4 -> A B C D C B (ping-pong, so it loops smoothly)."""
+    views = max(2, int(views))
+    return list(range(views)) + list(range(views - 2, 0, -1))
+
+
+def wiggle_slots(a, b, step, views):
+    """[(lo, hi, view)] cycling through wiggle_order(views) every `step` frames (float ok, no drift)."""
+    order, out, k = wiggle_order(views), [], 0
+    while True:
+        lo, hi = a + int(round(k * step)), min(b, a + int(round((k + 1) * step)))
+        if lo >= b:
+            return out
+        if hi > lo:
+            out.append((lo, hi, order[k % len(order)]))
+        k += 1
+
+
+def match_shift(a, b, w, h, cx, cy, half, search, step=1, guess=(0, 0), info=None):
+    """Where the (2*half)^2 patch of grayscale image `a` centred on (cx, cy) went in `b` (both w x h bytes).
+    Searches +-`search` px around `guess`, sampling every `step` px. Returns (dx, dy) with sub-pixel
+    refinement, or None when nothing fits. Pass a dict as `info` to get "err": the mean difference at the
+    match relative to the patch's own contrast (0 = perfect, around 1 = no real match)."""
+    from operator import sub
+    half = int(min(half, w // 2 - 1, h // 2 - 1))
+    cx = int(min(max(round(cx), half), w - half))
+    cy = int(min(max(round(cy), half), h - half))
+    x0, y0, n = cx - half, cy - half, 2 * half
+    rows = [a[(y0 + r) * w + x0:(y0 + r) * w + x0 + n:step] for r in range(0, n, step)]
+
+    def cost(dx, dy, limit=None):
+        if x0 + dx < 0 or y0 + dy < 0 or x0 + dx + n > w or y0 + dy + n > h:
+            return None
+        c = 0
+        for k, r in enumerate(rows):
+            o = (y0 + dy + k * step) * w + x0 + dx
+            c += sum(map(abs, map(sub, r, b[o:o + n:step])))
+            if limit is not None and c >= limit:
+                break
+        return c
+
+    gx, gy = int(round(guess[0])), int(round(guess[1]))
+    best = None
+    for dy in range(gy - search, gy + search + 1):
+        for dx in range(gx - search, gx + search + 1):
+            c = cost(dx, dy, best[0] if best else None)
+            if c is not None and (best is None or c < best[0]):
+                best = (c, dx, dy)
+    if best is None:
+        return None
+    c0, dx, dy = best
+    if info is not None:
+        vals = [p for r in rows for p in r]
+        mean = sum(vals) / float(len(vals))
+        info["err"] = (c0 / float(len(vals))) / max(2.0, sum(abs(p - mean) for p in vals) / len(vals))
+
+    def vertex(cm, cp):
+        if cm is None or cp is None or cm + cp - 2 * c0 <= 0:
+            return 0.0
+        return max(-0.5, min(0.5, 0.5 * (cm - cp) / float(cm + cp - 2 * c0)))
+    return (dx + vertex(cost(dx - 1, dy), cost(dx + 1, dy)), dy + vertex(cost(dx, dy - 1), cost(dx, dy + 1)))
+
+
+def fit_scale(tw, th, sw, sh, mode="scaleToFit"):
+    """Timeline px per source px under Resolve's mismatched-resolution setting."""
+    mode = str(mode or "")
+    if "Crop" in mode and "center" not in mode.lower():
+        return max(tw / float(sw), th / float(sh))
+    if mode.lower().startswith("center"):
+        return 1.0
+    return min(tw / float(sw), th / float(sh))
 
 
 def cdl_slope(ref, cur, lo=0.6, hi=1.6):
@@ -2050,6 +2124,206 @@ def sf_bounce(v):
                 "forward" if swap else "reversed", looked, graded, note))
 
 
+def _gray_frames(path, t, count, w, h):
+    """`count` consecutive frames from `t` seconds as w x h grayscale bytes."""
+    _, out, _ = _ff(["ffmpeg", "-v", "error", "-ss", "%.4f" % max(0.0, t), "-i", path, "-frames:v", str(count),
+                     "-vf", "scale=%d:%d" % (w, h), "-an", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    return [out[k * w * h:(k + 1) * w * h] for k in range(len(out) // (w * h))]
+
+
+def _wiggle_measure(path, src0, cf, sw, sh, pivot, views, gap, target=0.015):
+    """Tracks the pivot and four background points from source frame `src0`. Picks the frame gap (when `gap` is
+    None) where the background has moved ~`target` of the width relative to the pivot (= the parallax).
+    Returns (gap, parallax as a fraction of the width, [pivot shift of each view in source px],
+    [mean brightness 0-255 of each view])."""
+    W = 320
+    H = max(2, int(round(W * sh / float(sw) / 2)) * 2)
+    need = 1 + (views - 1) * (gap or 15)
+    frames = _gray_frames(path, (src0 - 0.25) / cf, need, W, H)
+    if len(frames) < 2:
+        raise RuntimeError("Could not read frames from %s" % os.path.basename(path))
+    pts = [(pivot[0] * W, pivot[1] * H)] + [(x * W, y * H) for x, y in ((.2, .25), (.8, .25), (.2, .8), (.8, .8))]
+    cum, track, par = [(0.0, 0.0)] * len(pts), [[(0.0, 0.0)] * len(pts)], [0.0]
+    for f in range(1, len(frames)):
+        nxt = []
+        for (x, y), (ux, uy) in zip(pts, cum):
+            d = match_shift(frames[f - 1], frames[f], W, H, x + ux, y + uy, 16, 8, 2) or (0.0, 0.0)
+            nxt.append((ux + d[0], uy + d[1]))
+        cum = nxt
+        track.append(cum)
+        rel = sorted(math.hypot(cx - cum[0][0], cy - cum[0][1]) for cx, cy in cum[1:])
+        par.append(rel[-2] / W)
+        if gap is None and par[-1] >= target:
+            gap = f
+            break
+    if gap is None:
+        gap = max(1, min(6, (len(frames) - 1) // max(1, views - 1)))
+    last = (views - 1) * gap
+    if last >= len(track):  # extend the pivot track to the last view
+        more = _gray_frames(path, (src0 + len(track) - 1 - 0.25) / cf, last - len(track) + 2, W, H)
+        x, y = pts[0]
+        for f in range(1, len(more)):
+            ux, uy = track[-1][0]
+            d = match_shift(more[f - 1], more[f], W, H, x + ux, y + uy, 16, 8, 2) or (0.0, 0.0)
+            track.append([(ux + d[0], uy + d[1])])
+    # match each view straight against view A: the better of the chained track and a wide direct search,
+    # then refine at 960 px
+    W2 = 960
+    H2 = max(2, int(round(W2 * sh / float(sw) / 2)) * 2)
+    k2 = W2 / float(W)
+    base = _gray_frames(path, (src0 - 0.25) / cf, 1, W2, H2)
+    if not base:
+        raise RuntimeError("Could not read frames from %s" % os.path.basename(path))
+    small0 = frames[0]
+    px, py = pivot[0] * W, pivot[1] * H
+    shifts, luma, err = [(0.0, 0.0)], [sum(base[0]) / float(len(base[0]))], 0.0
+    for k in range(1, views):
+        f = min(k * gap, len(track) - 1)
+        small = _gray_frames(path, (src0 + k * gap - 0.25) / cf, 1, W, H)
+        img = _gray_frames(path, (src0 + k * gap - 0.25) / cf, 1, W2, H2)
+        if not small or not img:
+            raise RuntimeError("Could not read frames from %s" % os.path.basename(path))
+        tries = []
+        for guess, search in ((track[f][0], 6), ((0.0, 0.0), int(W * 0.12))):
+            i = {}
+            d = match_shift(small0, small[0], W, H, px, py, 16, search, 2, guess, i)
+            if d:
+                tries.append((i["err"], d))
+        g = min(tries)[1] if tries else track[f][0]
+        i = {}
+        d = match_shift(base[0], img[0], W2, H2, pivot[0] * W2, pivot[1] * H2, 48, 4, 3, (g[0] * k2, g[1] * k2), i)
+        if d:
+            err = max(err, i["err"])
+        d = d or (g[0] * k2, g[1] * k2)
+        luma.append(sum(img[0]) / float(len(img[0])))
+        shifts.append((d[0] * sw / float(W2), d[1] * sh / float(H2)))
+    return gap, par[min(gap, len(par) - 1)], shifts, luma, err
+
+
+def sf_wiggle(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    start = (v.get("start") or "playhead").strip().lower()
+    in_out = _mark_in_out(tl) if start.startswith("in") else None
+    if start.startswith("in") and not in_out:
+        raise RuntimeError("Set In and Out marks on the timeline first (I / O keys)")
+    if in_out:
+        a = in_out[0]
+    else:
+        a = _drop_frame(tl) if start.startswith("drop") else _playhead(tl, fps)
+        if a is None:
+            raise RuntimeError("No DROP marker on this timeline" if start.startswith("drop") else "Could not read the playhead")
+    hold = (v.get("hold") or "0.12").strip().lower()
+    len_text = (v.get("length") or "1.5").strip()
+    bpm_text = (v.get("bpm") or "auto").strip().lower()
+    bpm = None if bpm_text in ("", "auto") else float(bpm_text)
+    if hold in NOTE_DIV or any(u in len_text.lower() for u in ("beat", "bar")):
+        snapped, _, bpm, _ = _beat_range(tl, fps, a, 1, bpm)
+        if not in_out:
+            a = snapped
+    if hold in NOTE_DIV:
+        step, how = 60.0 / bpm * fps / NOTE_DIV[hold], "%s notes at %.1f BPM" % (hold, bpm)
+    else:
+        try:
+            step = float(hold.split()[0]) * fps
+        except ValueError:
+            raise RuntimeError("Hold must be seconds (0.12) or a note: %s" % " / ".join(NOTE_DIV))
+        how = "%.2fs per view" % (step / fps)
+    step = max(1.0, step)
+    b = in_out[1] if in_out else a + parse_length(len_text, fps, bpm)
+    views = max(2, min(4, int(_num(v, "views", 2))))
+    gap_text = (v.get("gap") or "auto").strip().lower()
+    gap = None if gap_text in ("", "auto") else max(1, int(float(gap_text)))
+    piv = (v.get("pivot") or "center").strip().lower()
+    try:
+        pivot = (0.5, 0.5) if piv.startswith("c") else tuple(max(0.05, min(0.95, float(x))) for x in piv.split(","))[:2]
+    except ValueError:
+        raise RuntimeError("Pivot must be center or x,y fractions of the frame (0.5,0.4)")
+    live = (v.get("motion") or "freeze").strip().lower().startswith("live")
+    looks = (v.get("looks") or "none").strip().lower()
+    base_t = int(_num(v, "track", 1))
+    it = next((i for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem() and i.GetStart() <= a < i.GetEnd()), None)
+    if not it:
+        raise RuntimeError("No footage on track %d at %s" % (base_t, kt._tc(tl, a, fps)))
+    mpi = it.GetMediaPoolItem()
+    cf = _cfps(mpi, fps)
+    path = kt._path(it)
+    try:
+        sw, sh = [int(x) for x in str(mpi.GetClipProperty("Resolution")).lower().split("x")[:2]]
+    except ValueError:
+        sw, sh = int(tl.GetSetting("timelineResolutionWidth")), int(tl.GetSetting("timelineResolutionHeight"))
+    tw, th = int(tl.GetSetting("timelineResolutionWidth")), int(tl.GetSetting("timelineResolutionHeight"))
+    src_a = kt._src_start(it) + (a - it.GetStart()) * cf / fps
+    gap, par, shifts, luma, err = _wiggle_measure(path, int(round(src_a)), cf, sw, sh, pivot, views, gap)
+
+    tl = _maybe_dup(project, tl, v, "wiggle")
+    new_t = _track_above(tl, base_t + 1)
+    it = next(i for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem() and i.GetStart() <= a < i.GetEnd())
+    try:
+        frames = int(float(mpi.GetClipProperty("Frames") or 0))
+    except (TypeError, ValueError):
+        frames = 0
+    slots = rc.fit_slots(wiggle_slots(a, b, step, views), fps / cf)
+    infos, which = [], []
+    for lo, hi, k, n in slots:
+        src0 = src_a + k * gap + ((lo - a) * cf / fps if live else 0)
+        if frames:
+            src0 = min(src0, frames - n)
+        src0 = int(round(max(0.0, src0)))
+        infos.append({"mediaPoolItem": mpi, "startFrame": src0, "endFrame": src0 + n - 1, "mediaType": 1,
+                      "trackIndex": new_t, "recordFrame": lo})
+        which.append(k)
+    placed = _append(project.GetMediaPool(), tl, infos)
+    by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
+    pieces = [(by_pos[i["recordFrame"]], k) for i, k in zip(infos, which) if i["recordFrame"] in by_pos]
+    graded = _dress([(p, it) for p, _ in pieces])
+
+    def prop(k, d):
+        try:
+            return float(it.GetProperty(k))
+        except (TypeError, ValueError):
+            return d
+    z0, pan0, tilt0 = prop("ZoomX", 1.0), prop("Pan", 0.0), prop("Tilt", 0.0)
+    px = fit_scale(tw, th, sw, sh, tl.GetSetting("timelineInputResMismatchBehavior")) * z0
+    punch_text = (v.get("punch") or "auto").strip().lower()
+    need = max([0.0] + [2 * abs(dx) * px / tw for dx, _ in shifts] + [2 * abs(dy) * px / th for _, dy in shifts])
+    punch = min(1.2, 1.0 + need * 1.1 + 0.005) if punch_text in ("", "auto") else max(1.0, float(punch_text))
+    for p, k in pieces:
+        dx, dy = shifts[k]
+        p.SetProperty("ZoomX", z0 * punch)
+        p.SetProperty("ZoomY", z0 * punch)
+        p.SetProperty("Pan", pan0 - dx * px * punch)
+        p.SetProperty("Tilt", tilt0 + dy * px * punch)
+    comps = 0
+    for p, k in pieces:
+        kind = None
+        if looks.startswith("glow"):
+            kind = "halation" if k == 0 else "dark"
+        amount = 1.0 if kind == "halation" else 0.6
+        comps += _fusion_look(p, kind, amount, 1 if live else 1000000, 1)
+    _marker(tl, a, "Pink", "WIGGLE 3D", "%d views, gap %d fr, %s" % (views, gap, how), b - a)
+    warn = ""
+    if par < 0.006:
+        warn += (" Very little parallax here (%.1f%% of the width): wiggle 3D needs the camera moving sideways "
+                 "or orbiting; try a bigger gap or another moment." % (par * 100))
+    if err > 0.6:
+        warn += (" Weak lock on the pivot (blurry or moving there): set the pivot on a sharp, still subject, "
+                 "e.g. 0.4,0.6.")
+    elif need * 1.1 > 0.195:
+        warn += " Big shift between views, so edges may show even at 1.2x: try a smaller gap."
+    jump = (max(luma) - min(luma)) / max(1.0, max(luma))
+    if jump > 0.15:
+        warn += (" The views differ %d%% in brightness (flashing lights?), so it will flicker: try gap %d or "
+                 "another moment." % (jump * 100, gap + 1))
+        if fps / step > 3 and (b - a) > fps:
+            warn += " Over 3 flashes a second for more than a second can bother photosensitive viewers."
+    return ("Wiggle 3D on %s: %d views %d frames apart (%.1f%% parallax), %s, %s, %d pieces on V%d, aligned on the "
+            "pivot (%s) with a %.3fx punch-in, %s to %s. Grade copied to %d, %d Fusion comps.%s" % (
+                tl.GetName(), views, gap, par * 100, how, "live" if live else "frozen", len(pieces), new_t,
+                "center" if piv.startswith("c") else "%.2f,%.2f" % pivot, punch, kt._tc(tl, a, fps),
+                kt._tc(tl, b, fps), graded, comps, warn))
+
+
 def sf_shutter(v):
     project, tl = kt._need_tl()
     fps = kt._fps(tl)
@@ -2513,6 +2787,18 @@ TABS = [
           ("drop", "Frame drop: hold each frame N (1 = off)", "1"),
           ("smear", "Shutter smear: frames blended (match = drop, 1 = crisp)", "match"),
           ("track", "Main footage track", "1"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_bounce),
+        ("sf_wiggle", "Wiggle 3D", "Wiggle stereoscopy: flips between 2-4 views of the same moment a few frames apart (a moving camera gives the parallax), frozen and aligned so the subject at the pivot stays locked while the background swings around it. Auto picks the frame gap from the measured parallax. A note value (1/16) locks the wiggle to the beat. Builds on a duplicate.",
+         [("start", "Start: playhead / in-out / drop", "playhead"),
+          ("length", "Length if not in-out: sec / N beats / N bars", "1.5"),
+          ("hold", "Each view: seconds (0.12) or note 1/8 / 1/16", "0.12"),
+          ("bpm", "BPM for notes / beats (auto = detect)", "auto"),
+          ("views", "Views: 2 (A B) / 3 (A B C B) / 4", "2"),
+          ("gap", "Frames between views (auto = from parallax)", "auto"),
+          ("pivot", "Pivot: center or x,y (0-1, from top left)", "center"),
+          ("motion", "Motion: freeze (classic) / live (keeps playing)", "freeze"),
+          ("punch", "Punch-in to hide edges (auto or x)", "auto"),
+          ("looks", "Looks: none / glow-dark (halation on A, dark on the rest)", "none"),
+          ("track", "Main footage track", "1"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_wiggle),
         ("sf_shutter", "Frame drop / shutter drag", "Low-shutter-speed look: holds every frame for N frames (choppy, step-printed motion) and smears the frames before each one into it like a long exposure. Fusion comp on a copy of the range, on its own track. smear 1 = crisp frame drop only.",
          [("start", "Start: playhead / in-out / drop", "playhead"),
           ("length", "Length if not in-out: sec / N beats / N bars", "1"),
