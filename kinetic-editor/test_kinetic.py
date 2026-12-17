@@ -407,6 +407,30 @@ class SocialSuiteTest(unittest.TestCase):
         raw = zlib.decompress(data[data.index(b"IDAT") + 4:-16])
         self.assertEqual(len(raw), 30 * (1 + 40 * 4))
 
+    def test_flicker_slots(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.flicker_slots(100, 110, 2), [(102, 104), (106, 108)])
+        self.assertEqual(ks.flicker_slots(100, 107, 3), [(103, 106)])
+        self.assertEqual(ks.flicker_slots(100, 105, 2), [(102, 104)])
+        self.assertEqual(ks.flicker_slots(98, 106, 2), [(100, 102), (104, 106)])  # A slots of the real-camera mode
+        self.assertEqual(ks.flicker_slots(100, 118, 2, ghost=True), [(100, 118)])
+        self.assertEqual(ks.flicker_slots(100, 100, 2), [])
+
+    def test_flicker_beat_sync(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.subdivide([0, 12, 24], 2), [0, 6, 12, 18, 24])
+        self.assertEqual(ks.subdivide([0, 12, 24, 36, 48], 0.5), [0, 24, 48])
+        # stutter on each beat: B 2 fr, A 2 fr, B 2 fr; cut short by the next hit / the range end
+        self.assertEqual(ks.beat_slots([100, 112], 120, 2, 2), [(100, 102), (104, 106), (112, 114), (116, 118)])
+        self.assertEqual(ks.beat_slots([100, 103], 105, 2, 2), [(100, 102), (103, 105)])
+        self.assertEqual(ks.grid_slots([100, 103, 106, 109], 112), [(103, 106), (109, 112)])
+        self.assertEqual(ks.complement([(102, 104), (106, 108)], 100, 110), [(100, 102), (104, 106), (108, 110)])
+        self.assertEqual(ks.parse_length("2 beats", 24, 120), 24)
+        self.assertEqual(ks.parse_length("1 bar", 24, 120), 48)
+        self.assertEqual(ks.parse_length("0.5", 24), 12)
+        with self.assertRaises(ValueError):
+            ks.parse_length("2 beats", 24)
+
 
 if __name__ == "__main__":
     unittest.main()

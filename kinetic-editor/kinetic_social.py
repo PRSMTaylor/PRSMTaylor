@@ -341,6 +341,76 @@ def plan_sfx(cuts, drop=None, hits=(), total=None, density=1.0, rng=None, lead=0
     return sorted(ev)
 
 
+def flicker_slots(a, b, every=2, ghost=False):
+    """[(lo, hi)] spans of [a, b) that show angle B: every other `every`-frame piece, starting with A.
+    Ghost = one span over the whole range (B laid over A at reduced opacity)."""
+    if b <= a:
+        return []
+    if ghost:
+        return [(a, b)]
+    every = max(1, int(every))
+    return [(lo, min(lo + every, b)) for lo in range(a + every, b, 2 * every)]
+
+
+NOTE_DIV = {"1/2": 0.5, "1/4": 1, "1/8": 2, "1/16": 4}
+
+
+def subdivide(beats, div=1):
+    """Beat positions split into `div` equal steps per beat (2 = 1/8 notes, 4 = 1/16); div 0.5 = every other beat."""
+    if div < 1:
+        return beats[::int(round(1 / div))]
+    out = []
+    for x, y in zip(beats, beats[1:]):
+        out += [x + (y - x) * k / float(div) for k in range(int(div))]
+    return out + beats[-1:]
+
+
+def beat_slots(hits, b, every=2, pieces=2):
+    """B spans for a stutter on each hit: `pieces` flashes of `every` frames with A between them,
+    cut short by the next hit and the range end."""
+    out = []
+    for i, h in enumerate(hits):
+        stop = min(hits[i + 1] if i + 1 < len(hits) else b, b)
+        for k in range(max(1, int(pieces))):
+            lo = h + 2 * k * every
+            hi = min(lo + every, stop)
+            if hi > lo:
+                out.append((lo, hi))
+    return out
+
+
+def grid_slots(grid, b):
+    """A / B alternating at each grid point (A first)."""
+    pts = [g for g in grid if g < b] + [b]
+    return [(pts[i], pts[i + 1]) for i in range(1, len(pts) - 1, 2) if pts[i + 1] > pts[i]]
+
+
+def complement(slots, a, b):
+    """The parts of [a, b) not covered by `slots`."""
+    out, cur = [], a
+    for lo, hi in sorted(slots):
+        if lo > cur:
+            out.append((cur, lo))
+        cur = max(cur, hi)
+    if cur < b:
+        out.append((cur, b))
+    return out
+
+
+def parse_length(text, fps, bpm=None):
+    """Frames for '0.75' (seconds), '4 beats' or '1 bar' (4 beats; needs the bpm)."""
+    parts = str(text or "").strip().lower().split()
+    try:
+        n = float(parts[0]) if parts else 0.75
+    except ValueError:
+        raise ValueError("Length must be seconds, 'N beats' or 'N bars' (got %r)" % text)
+    unit = parts[1] if len(parts) > 1 else "sec"
+    if unit.startswith(("beat", "bar")):
+        if not bpm:
+            raise ValueError("A length in beats needs the BPM")
+        n *= (4 if unit.startswith("bar") else 1) * 60.0 / bpm
+    return max(1, int(round(n * fps)))
+
 def cdl_slope(ref, cur, lo=0.6, hi=1.6):
     """Per-channel CDL slope that moves `cur` mean RGB (0..1) onto `ref` (white balance + exposure)."""
     return tuple(round(max(lo, min(hi, r / max(c, 1e-3))), 4) for r, c in zip(ref, cur))
@@ -1455,6 +1525,225 @@ def _clip_under_playhead(tl, fps):
     return cur if cur and cur.GetMediaPoolItem() else None
 
 
+def _mark_in_out(tl):
+    """(in, out) as absolute frames with out exclusive, or None when no In/Out is set."""
+    try:
+        m = (tl.GetMarkInOut() or {}).get("video") or {}
+    except Exception:
+        return None
+    if "in" not in m or "out" not in m:
+        return None
+    base = tl.GetStartFrame()
+    a, b = base + int(m["in"]), base + int(m["out"]) + 1
+    return (a, b) if b > a else None
+
+
+def _track_above(tl, idx):
+    """Inserts an empty video track at `idx` (falls back to a new top track); returns its index."""
+    n = tl.GetTrackCount("video") or 0
+    if idx <= n:
+        try:
+            if tl.AddTrack("video", {"index": idx}) and (tl.GetTrackCount("video") or 0) == n + 1 \
+                    and not tl.GetItemListInTrack("video", idx):
+                return idx
+        except Exception:
+            pass
+        if (tl.GetTrackCount("video") or 0) > n:
+            return next(t for t in range(n + 1, 0, -1) if not tl.GetItemListInTrack("video", t))
+    if not tl.AddTrack("video"):
+        raise RuntimeError("Could not add a video track")
+    return tl.GetTrackCount("video")
+
+
+def _song_beats(tl, fps, lo, hi, bpm=None, pad=6.0):
+    """(bpm, beat positions as absolute timeline frames) of the song playing over [lo, hi),
+    fitted on that stretch only (with `pad` seconds either side). None when no song is there."""
+    import tempfile
+    import kinetic_audio as ka
+    song = None
+    for t in range(1, (tl.GetTrackCount("audio") or 0) + 1):
+        for it in tl.GetItemListInTrack("audio", t) or []:
+            if kt._path(it) and it.GetStart() < hi and it.GetEnd() > lo \
+                    and (song is None or it.GetDuration() > song.GetDuration()):
+                song = it
+    if song is None:
+        return None
+    path, src_s, _ = _src_secs(song, fps)
+    w0 = max(0.0, src_s + (lo - song.GetStart()) / fps - pad)
+    w1 = src_s + (hi - song.GetStart()) / fps + pad
+    tmp = tempfile.mkdtemp()
+    wav = os.path.join(tmp, "beats.wav")
+    try:
+        code, _, err = _ff(["ffmpeg", "-y", "-v", "error", "-ss", "%.3f" % w0, "-t", "%.3f" % (w1 - w0),
+                            "-i", path, "-vn", "-ac", "1", "-ar", "22050", wav])
+        if code or not os.path.isfile(wav):
+            raise RuntimeError("Could not read the song %s: %s" % (os.path.basename(path), err.strip()[-200:]))
+        samples, sr = ka.load_wav_mono(wav)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    flux, dt = ka.onset_strength(samples, sr)
+    est = bpm or ka.estimate_tempo(flux, dt)
+    beats, got = ka.beat_grid(flux, dt, est, len(samples) / float(sr), refine=0.0 if bpm else 0.03)
+    return got, [song.GetStart() + (w0 + t - src_s) * fps for t in beats]
+
+
+def sf_flicker(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    start = (v.get("start") or "playhead").strip().lower()
+    sync = (v.get("sync") or "off").strip().lower()
+    sync = "off" if sync.startswith(("off", "no")) else ("grid" if sync.startswith("grid") else "beats")
+    len_text = (v.get("length") or "0.75").strip()
+    in_out = None
+    if start.startswith("in"):
+        in_out = _mark_in_out(tl)
+        if not in_out:
+            raise RuntimeError("Set In and Out marks on the timeline first (I / O keys)")
+        a = in_out[0]
+    else:
+        a = _drop_frame(tl) if start.startswith("drop") else _playhead(tl, fps)
+        if a is None:
+            raise RuntimeError("No DROP marker on this timeline" if start.startswith("drop") else "Could not read the playhead")
+
+    bpm_text = (v.get("bpm") or "auto").strip().lower()
+    bpm = None if bpm_text in ("", "auto") else float(bpm_text)
+    beats = None
+    if sync != "off" or any(u in len_text.lower() for u in ("beat", "bar")):
+        hi = in_out[1] if in_out else a + int(20 * fps)
+        got = _song_beats(tl, fps, a, hi, bpm)
+        if got:
+            bpm, beats = got
+        elif bpm:
+            beats = [a + k * 60.0 / bpm * fps for k in range(int((hi - a) / (60.0 / bpm * fps)) + 2)]
+        else:
+            raise RuntimeError("No song on the timeline under that range; type the BPM instead of auto")
+    if beats:
+        step = beats[1] - beats[0] if len(beats) > 1 else 60.0 / bpm * fps
+        while beats[0] > a - step:
+            beats.insert(0, beats[0] - step)
+    note = (v.get("note") or "1/4").strip()
+    if note not in NOTE_DIV:
+        raise RuntimeError("Note must be one of %s" % " / ".join(NOTE_DIV))
+    hits = []
+    if sync != "off":
+        grid = subdivide(beats, NOTE_DIV[note])
+        a = int(round(min(grid, key=lambda g: abs(g - a))))  # start on the beat
+    if in_out:
+        b = in_out[1]
+    else:
+        b = a + parse_length(len_text, fps, bpm)
+    if sync != "off":
+        while grid[-1] < b:
+            grid.append(grid[-1] + (grid[-1] - grid[-2]))
+        hits = sorted(set(int(round(g)) for g in grid if a <= round(g) < b))
+
+    base_t = int(_num(v, "track", 1))
+    angle = (v.get("angle") or "fake").strip().lower()
+    fake = not angle.startswith("track")
+    b_t = base_t if fake else int(angle.split()[-1])
+    if not fake and b_t <= base_t:
+        raise RuntimeError("The second camera's track must be above track %d" % base_t)
+    ghost = (v.get("style") or "cut").strip().lower().startswith("ghost")
+    every = max(1, int(_num(v, "every", 2)))
+    slip = int(_num(v, "slip", 2)) if fake else 0
+    punch, rot, nudge = _num(v, "punch", 1.08), _num(v, "rotate", 1.5), _num(v, "nudge", 20)
+    opacity = _num(v, "opacity", 45)
+
+    # B slots = when angle B shows. fake: B (same clip, punched in) goes over the main track in those slots.
+    # real: A goes over the second camera everywhere else, so B shows through in the slots.
+    if sync == "beats":
+        slots = beat_slots(hits, b, every, int(_num(v, "pieces", 2)))
+    elif sync == "grid":
+        slots = grid_slots(hits, b)
+    else:
+        slots = flicker_slots(a, b, every, ghost)
+    if not fake:
+        slots = complement(slots, a, b) if not (ghost and sync == "off") else slots
+    src_t = base_t
+    src_items = [i for i in kt._video_items(tl, src_t) if i.GetMediaPoolItem()]
+    if not any(i.GetStart() < b and i.GetEnd() > a for i in src_items):
+        raise RuntimeError("No footage on track %d between %s and %s" % (src_t, kt._tc(tl, a, fps), kt._tc(tl, b, fps)))
+    if not fake and not any(i.GetStart() < b and i.GetEnd() > a for i in kt._video_items(tl, b_t)):
+        raise RuntimeError("No second-camera footage on track %d in that range" % b_t)
+
+    tl = _maybe_dup(project, tl, v, "flicker")
+    src_items = [i for i in kt._video_items(tl, src_t) if i.GetMediaPoolItem()]
+    new_t = _track_above(tl, (base_t if fake else b_t) + 1)
+    pool = project.GetMediaPool()
+    infos, owners = [], []
+    for lo, hi in slots:
+        for it in src_items:
+            s, e = it.GetStart(), it.GetEnd()
+            x0, x1 = max(lo, s), min(hi, e)
+            if x1 <= x0:
+                continue
+            mpi = it.GetMediaPoolItem()
+            cf = _cfps(mpi, fps)
+            src0 = kt._src_start(it) + (x0 - s) * cf / fps
+            n = (x1 - x0) * cf / fps
+            try:
+                total = int(float(mpi.GetClipProperty("Frames") or 0))
+            except (TypeError, ValueError):
+                total = 0
+            off = slip * cf / fps
+            if total and src0 + off + n > total:
+                off = -off
+            src0 = max(0.0, src0 + off)
+            infos.append({"mediaPoolItem": mpi, "startFrame": int(round(src0)),
+                          "endFrame": int(round(src0 + n)) - 1, "mediaType": 1,
+                          "trackIndex": new_t, "recordFrame": x0})
+            owners.append(it)
+    placed = _append(pool, tl, infos)
+    by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
+    keys = ("Pan", "Tilt", "ZoomX", "ZoomY", "RotationAngle", "CropLeft", "CropRight", "CropTop", "CropBottom",
+            "FlipX", "FlipY")
+    groups, done = {}, 0
+    for info, src in zip(infos, owners):
+        p = by_pos.get(info["recordFrame"])
+        if not p:
+            continue
+        done += 1
+        cur = {}
+        for k in keys:
+            try:
+                val = src.GetProperty(k)
+                if val is not None:
+                    cur[k] = val
+                    p.SetProperty(k, val)
+            except Exception:
+                pass
+        if fake:
+            p.SetProperty("ZoomX", float(cur.get("ZoomX", 1.0)) * punch)
+            p.SetProperty("ZoomY", float(cur.get("ZoomY", 1.0)) * punch)
+            p.SetProperty("RotationAngle", float(cur.get("RotationAngle", 0.0)) + rot)
+            p.SetProperty("Pan", float(cur.get("Pan", 0.0)) + nudge)
+            p.SetProperty("Tilt", float(cur.get("Tilt", 0.0)) - nudge / 2.0)
+        if ghost:
+            p.SetProperty("Opacity", opacity)
+        try:
+            p.SetClipColor("Pink")
+        except Exception:
+            pass
+        groups.setdefault(id(src), (src, []))[1].append(p)
+    graded = 0
+    for src, items in groups.values():
+        try:
+            if src.CopyGrades(items):
+                graded += len(items)
+        except Exception:
+            pass
+    tempo = " on %s notes at %.1f BPM (%d hits)" % (note, bpm, len(hits)) if sync != "off" else ""
+    _marker(tl, a, "Pink", "FLICKER", "%s, every %d fr%s" % ("ghost" if ghost else "cut", every, tempo), b - a)
+    secs = (b - a) / fps
+    note = ""
+    if secs > 1.5 and not ghost:
+        note = " Long flicker (%.1fs): keep it short; fast flicker can bother photosensitive viewers." % secs
+    return ("%s%s on %s: %d of %d pieces on V%d (%s), %s to %s (%.2fs), grade copied to %d.%s" % (
+        "Ghost angle" if ghost else "Flicker cut", tempo, tl.GetName(), done, len(infos), new_t,
+        "fake angle %.2fx, %+.1f deg, slip %d fr" % (punch, rot, slip) if fake else "V%d over the 2nd camera on V%d" % (src_t, b_t),
+        kt._tc(tl, a, fps), kt._tc(tl, b, fps), secs, graded, note))
+
+
 def co_copy(v):
     project, tl = kt._need_tl()
     src = _clip_under_playhead(tl, kt._fps(tl))
@@ -1852,6 +2141,17 @@ TABS = [
         ("sf_captions", "Auto captions", "Resolve Studio speech-to-text onto a subtitle track, short lines for vertical video.",
          [("language", "Language (auto / english / spanish ...)", "auto"), ("chars", "Characters per line", "20"),
           ("lines", "Lines (1 / 2)", "1"), ("gap", "Gap between captions (frames)", "0")], sf_captions),
+        ("sf_flicker", "Flicker cut", "Alternates two angles every few frames (a strobe / 2-camera flicker), locked to the song's beat: a stutter on each hit, or switching on every 1/8 or 1/16 note. fake = the same clip punched in, tilted and slipped as angle B; track N = a synced 2nd camera already on track N. Builds on a duplicate.",
+         [("start", "Start: playhead / in-out / drop", "playhead"),
+          ("length", "Length if not in-out: sec / N beats / N bars", "2 beats"),
+          ("sync", "Beat sync: beats (stutter on each hit) / grid (switch on every note) / off", "beats"),
+          ("bpm", "BPM (auto = detect from the song)", "auto"), ("note", "Hit on: 1/2 / 1/4 / 1/8 / 1/16 notes", "1/4"),
+          ("pieces", "Beats: flashes per hit", "2"),
+          ("every", "Flash length (frames)", "2"), ("angle", "Angle B: fake / track N", "fake"),
+          ("track", "Main footage track", "1"), ("style", "Style: cut / ghost", "cut"),
+          ("punch", "Fake: punch-in (x)", "1.08"), ("rotate", "Fake: rotate (deg)", "1.5"),
+          ("nudge", "Fake: nudge (px)", "20"), ("slip", "Fake: slip (frames)", "2"),
+          ("opacity", "Ghost opacity (%)", "45"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_flicker),
     ]),
     ("Long form", [
         ("yt_chapters", "YouTube chapters", "Writes the chapter list for your YouTube description. Uses your %s markers (or any named markers); with none, finds the sections in the music and marks them so you can rename them." % CHAPTER_COLOR,
