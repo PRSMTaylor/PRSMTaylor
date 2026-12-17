@@ -1987,7 +1987,7 @@ def run_suite():
         show(ev["Index"])
 
     def go(ev):
-        ti = items["pages"].CurrentIndex
+        ti = items["tabs"].CurrentIndex  # Stack.CurrentIndex reads back garbage on macOS (Resolve 21)
         ai = items["act_%d" % ti].CurrentIndex
         akey, label, _, fields, fn = TABS[ti][1][ai]
         vals = {k: items["f_%s_%s" % (akey, k)].Text.strip() for k, _, _ in fields}
