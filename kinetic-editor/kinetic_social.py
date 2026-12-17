@@ -2239,7 +2239,9 @@ def sf_wiggle(v):
         pivot = (0.5, 0.5) if piv.startswith("c") else tuple(max(0.05, min(0.95, float(x))) for x in piv.split(","))[:2]
     except ValueError:
         raise RuntimeError("Pivot must be center or x,y fractions of the frame (0.5,0.4)")
-    live = (v.get("motion") or "freeze").strip().lower().startswith("live")
+    motion = (v.get("motion") or "freeze").strip().lower()
+    rev = motion.startswith("rev")
+    live = rev or motion.startswith("live")
     looks = (v.get("looks") or "none").strip().lower()
     base_t = int(_num(v, "track", 1))
     it = next((i for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem() and i.GetStart() <= a < i.GetEnd()), None)
@@ -2266,7 +2268,8 @@ def sf_wiggle(v):
     slots = rc.fit_slots(wiggle_slots(a, b, step, views), fps / cf)
     infos, which = [], []
     for lo, hi, k, n in slots:
-        src0 = src_a + k * gap + ((lo - a) * cf / fps if live else 0)
+        # reverse rewinds the range: the last slot ends on the first frame
+        src0 = src_a + k * gap + ((b - hi) * cf / fps if rev else (lo - a) * cf / fps if live else 0)
         if frames:
             src0 = min(src0, frames - n)
         src0 = int(round(max(0.0, src0)))
@@ -2277,6 +2280,13 @@ def sf_wiggle(v):
     by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
     pieces = [(by_pos[i["recordFrame"]], k) for i, k in zip(infos, which) if i["recordFrame"] in by_pos]
     graded = _dress([(p, it) for p, _ in pieces])
+    flipped = 0
+    if rev:
+        for p, _ in pieces:
+            try:
+                flipped += bool(p.SetSpeed({"Percentage": -100}))
+            except Exception:
+                pass
 
     def prop(k, d):
         try:
@@ -2306,6 +2316,8 @@ def sf_wiggle(v):
     if par < 0.006:
         warn += (" Very little parallax here (%.1f%% of the width): wiggle 3D needs the camera moving sideways "
                  "or orbiting; try a bigger gap or another moment." % (par * 100))
+    if rev and flipped < len(pieces):
+        warn += " Only %d of %d pieces reversed (needs Resolve 21's scripting SetSpeed)." % (flipped, len(pieces))
     if err > 0.6:
         warn += (" Weak lock on the pivot (blurry or moving there): set the pivot on a sharp, still subject, "
                  "e.g. 0.4,0.6.")
@@ -2319,7 +2331,7 @@ def sf_wiggle(v):
             warn += " Over 3 flashes a second for more than a second can bother photosensitive viewers."
     return ("Wiggle 3D on %s: %d views %d frames apart (%.1f%% parallax), %s, %s, %d pieces on V%d, aligned on the "
             "pivot (%s) with a %.3fx punch-in, %s to %s. Grade copied to %d, %d Fusion comps.%s" % (
-                tl.GetName(), views, gap, par * 100, how, "live" if live else "frozen", len(pieces), new_t,
+                tl.GetName(), views, gap, par * 100, how, "reversed" if rev else "live" if live else "frozen", len(pieces), new_t,
                 "center" if piv.startswith("c") else "%.2f,%.2f" % pivot, punch, kt._tc(tl, a, fps),
                 kt._tc(tl, b, fps), graded, comps, warn))
 
@@ -2795,7 +2807,7 @@ TABS = [
           ("views", "Views: 2 (A B) / 3 (A B C B) / 4", "2"),
           ("gap", "Frames between views (auto = from parallax)", "auto"),
           ("pivot", "Pivot: center or x,y (0-1, from top left)", "center"),
-          ("motion", "Motion: freeze (classic) / live (keeps playing)", "freeze"),
+          ("motion", "Motion: freeze (classic) / live (keeps playing) / reverse (rewinds)", "freeze"),
           ("punch", "Punch-in to hide edges (auto or x)", "auto"),
           ("looks", "Looks: none / glow-dark (halation on A, dark on the rest)", "none"),
           ("track", "Main footage track", "1"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_wiggle),
