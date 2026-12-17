@@ -2767,7 +2767,7 @@ TABS = [
           ("tol", "Look back for a cut (sec)", "3"), ("build", "Build timelines (yes/no)", "yes"),
           ("keep", "Build keeps: all (effects, titles; In/Out set) / media (clean clips only)", "all")], sf_split),
         ("sf_safe", "Safe-zone guide", "Adds a red/yellow overlay showing where the app UI covers the video, on its own top track.",
-         [("platform", "Platform: tiktok / reels / shorts", "tiktok"), ("action", "add / remove", "add")], sf_safe),
+         [("platform", "Platform: tiktok / reels / shorts", "tiktok"), ("action", "Action", "add")], sf_safe),
         ("sf_captions", "Auto captions", "Resolve Studio speech-to-text onto a subtitle track, short lines for vertical video.",
          [("language", "Language (auto / english / spanish ...)", "auto"), ("chars", "Characters per line", "20"),
           ("lines", "Lines (1 / 2)", "1"), ("gap", "Gap between captions (frames)", "0")], sf_captions),
@@ -2902,14 +2902,60 @@ def run_action(akey, vals):
     return ACTIONS[akey][4](vals)
 
 
-def _rows(ui, akey, fields, saved, cols=2):
-    cells = []
-    for k, label, default in fields:
-        cells.append(ui.VGroup({"Spacing": 0, "Weight": 1}, [
-            ui.Label({"Text": label, "Weight": 0, "MaximumSize": [4000, 18]}),
-            ui.LineEdit({"ID": "f_%s_%s" % (akey, k), "Text": saved.get(k, default), "Weight": 0,
-                         "MaximumSize": [4000, 26]})]))
-    return [ui.HGroup({"Spacing": 8, "Weight": 0}, cells[i:i + cols]) for i in range(0, len(cells), cols)]
+try:
+    import kinetic_lut as _kl
+    _LOOKS = tuple(sorted(_kl.PALETTES))
+except Exception:
+    _LOOKS = ("teal_orange",)
+_FONTS = ("Arial", "Helvetica Neue", "Futura", "Avenir Next", "Impact", "Gill Sans", "Montserrat")
+_HEX = ("FFFFFF", "000000", "FFD400", "FF2D55", "C084FC", "22D3EE")
+_SCOPES = ("all", "before drop", "after drop", "track 1", "track 2", "track 3")
+_PIECES = ("0.1", "0.15", "0.2", "0.3", "1/4", "1/8", "1/16")
+_NOTES = ["1/2", "1/4", "1/8", "1/16"]
+_HOOK_KEEP = ("all (effects, titles; In/Out set)", "media (clean clips only)")
+
+# Dropdowns for the suite's fields (see kinetic_tools.TOOL_CHOICES for the rules: list = fixed, tuple = editable).
+CHOICES = {
+    "th_find": {"count": ("4", "8", "12", "16"), "step": ("0.5", "1", "2"), "gap": ("2", "3", "5", "10")},
+    "th_build": {"font": _FONTS, "size": ("0.08", "0.12", "0.16", "0.2", "0.25"), "color": _HEX},
+    "sf_hooks": {"length": ("7", "15", "30", "60"), "count": ("1", "3", "5", "8")},
+    "sf_split": {"length": ("15", "30", "60", "90", "180"), "tol": ("1", "3", "5")},
+    "sf_safe": {"action": ["add", "remove"]},
+    "sf_captions": {"language": ("auto", "english", "spanish", "french", "german", "portuguese", "italian",
+                                 "japanese", "korean", "chinese"),
+                    "chars": ("12", "16", "20", "28", "36"), "lines": ["1", "2"], "gap": ("0", "1", "2", "4")},
+    "sf_loop": {"bars": ("1", "2", "4", "8", "16"), "seam_beats": ("0.5", "1", "2"), "every": ("1", "2", "3")},
+    "sf_flicker": {"note": _NOTES, "pieces": ("1", "2", "3", "4"), "every": ("1", "2", "3"),
+                   "angle": ("fake", "track 2", "track 3"), "punch": ("1.05", "1.08", "1.12", "1.2"),
+                   "rotate": ("0", "1", "1.5", "3"), "nudge": ("0", "10", "20", "40"), "slip": ("0", "1", "2", "3"),
+                   "opacity": ("30", "45", "60")},
+    "sf_bounce": {"piece": _PIECES, "strength": ("0.5", "1.0", "1.5", "2.0"), "dark": ("0.4", "0.6", "0.8", "1"),
+                  "punch": ("1.0", "1.05", "1.1"), "drop": ("1", "2", "3", "4"), "smear": ("match", "1", "2", "3")},
+    "sf_wiggle": {"hold": ("0.08", "0.1", "0.12", "0.16", "0.2", "1/8", "1/16"),
+                  "views": ["2 (A B)", "3 (A B C B)", "4 (A B C D C B)"],
+                  "gap": ("auto", "1", "2", "3", "4", "6", "8"),
+                  "pivot": ("center", "0.33,0.5 (left third)", "0.67,0.5 (right third)", "0.5,0.33 (upper third)",
+                            "0.5,0.67 (lower third)"),
+                  "punch": ("auto", "1.05", "1.1", "1.2")},
+    "sf_shutter": {"drop": ("2", "3", "4", "5", "6"), "smear": ("match", "1", "2", "3", "4")},
+    "yt_chapters": {"color": kt.MARKER_COLORS, "min": ("10", "20", "30", "60"), "max": ("6", "12", "20")},
+    "ly_build": {"font": _FONTS, "size": ("(auto)", "0.06", "0.08", "0.12"), "color": _HEX,
+                 "every": ("1", "2", "4", "8"), "per": ("2", "4", "8"), "first": ("0",), "seed": ("(random)",)},
+    "sb_build": {"drop": ("auto", "none"), "density": ("0.5", "1", "1.5", "2"), "gain": ("-12", "-6", "-3", "0"),
+                 "lead": ("0.15", "0.25", "0.4"), "seed": ("(random)",)},
+    "co_look": {"look": _LOOKS, "scope": _SCOPES, "node": ("1", "2", "3")},
+    "co_match": {"scope": _SCOPES, "node": ("1", "2", "3")},
+    "co_drx": {"scope": _SCOPES},
+    "co_copy": {"scope": _SCOPES},
+    "co_reset": {"scope": _SCOPES},
+    "wf_formats": {"formats": ("9:16;4:5;1:1", "9:16", "9:16;1:1", "4:5")},
+    "wf_queue": {"preset": list(PRESETS)},
+    "pf_check": {"minframes": ("1", "2", "3")},
+}
+
+
+def _rows(ui, akey, fields, saved, combos, cols=2):
+    return kt._field_rows(ui, fields, saved, cols, "f_%s_" % akey, CHOICES.get(akey), combos)
 
 
 def run_suite():
@@ -2920,9 +2966,9 @@ def run_suite():
         saved.setdefault("th_build", {})["stills"] = os.path.join(OUT, "thumbnails")
     if not (saved.get("sb_build") or {}).get("sfx"):
         saved.setdefault("sb_build", {})["sfx"] = _hub_sfx()
-    pages = []
+    pages, combos = [], {}
     for ti, (tab, acts) in enumerate(TABS):
-        sub = [ui.VGroup({"Spacing": 4}, _rows(ui, a[0], a[3], saved.get(a[0], {})) +
+        sub = [ui.VGroup({"Spacing": 4}, _rows(ui, a[0], a[3], saved.get(a[0], {}), combos) +
                          [ui.Label({"Text": "", "Weight": 1})]) for a in acts]
         pages.append(ui.VGroup({"Spacing": 4}, [
             ui.HGroup({"Weight": 0}, [ui.Label({"Text": "Action", "Weight": 0}), ui.ComboBox({"ID": "act_%d" % ti})]),
@@ -2938,6 +2984,7 @@ def run_suite():
             ui.Label({"ID": "status", "Text": "Pick a tab and an action.", "WordWrap": True, "Weight": 0,
                       "MinimumSize": [200, 54]})])])
     items = win.GetItems()
+    kt._fill_combos(items, combos)
     for ti, (tab, acts) in enumerate(TABS):
         items["tabs"].AddTab(tab)
         items["act_%d" % ti].AddItems([a[1] for a in acts])
@@ -2956,7 +3003,7 @@ def run_suite():
         ti = items["tabs"].CurrentIndex  # Stack.CurrentIndex reads back garbage on macOS (Resolve 21)
         ai = items["act_%d" % ti].CurrentIndex
         akey, label, _, fields, fn = TABS[ti][1][ai]
-        vals = {k: items["f_%s_%s" % (akey, k)].Text.strip() for k, _, _ in fields}
+        vals = {k: kt._field_value(items, "f_%s_%s" % (akey, k), combos) for k, _, _ in fields}
         data = kt._load()
         s = data.setdefault("social", {})
         s[akey] = vals

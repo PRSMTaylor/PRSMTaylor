@@ -479,5 +479,33 @@ class SocialSuiteTest(unittest.TestCase):
         self.assertAlmostEqual(ks.fit_scale(1080, 1350, 3840, 2160, "scaleToCrop"), 1350 / 2160.0)
 
 
+class DropdownTests(unittest.TestCase):
+    def test_choice_parsing(self):
+        import kinetic_tools as kt
+        self.assertEqual(kt.choice_value("freeze (classic)"), "freeze")
+        self.assertEqual(kt.choice_value("(random)"), "")
+        self.assertEqual(kt.choice_value("0.33,0.5 (left third)"), "0.33,0.5")
+        self.assertEqual(kt.field_choices("x", "Start: playhead / in-out / drop", "drop", None),
+                         (["playhead", "in-out", "drop"], False, "Start"))
+        self.assertEqual(kt.field_choices("x", "Work on a duplicate (yes/no)", "yes", None)[:2], (["yes", "no"], False))
+        self.assertIsNone(kt.field_choices("x", "Angle B: fake / track N", "fake", None))
+        self.assertIsNone(kt.field_choices("out", "Output folder", "", None))
+        self.assertEqual(kt.field_choices("x", "Lines (1 / 2)", "1", ["1", "2"])[2], "Lines")
+        self.assertTrue(kt.field_choices("seed", "Seed", "", ("(random)",))[1])
+
+    def test_every_default_is_selectable(self):
+        import kinetic_tools as kt
+        import kinetic_social as ks
+        forms = [(a[0], a[3], ks.CHOICES.get(a[0])) for _, acts in ks.TABS for a in acts]
+        forms += [(k, t[1], kt.TOOL_CHOICES.get(k)) for k, t in kt.TOOLS.items()]
+        for akey, fields, ch in forms:
+            keys = {f[0] for f in fields}
+            self.assertFalse(set(ch or {}) - keys, akey)
+            for k, label, default in fields:
+                c = kt.field_choices(k, label, default, (ch or {}).get(k))
+                if c and not c[1]:
+                    self.assertIn(default, [kt.choice_value(i) for i in c[0]], (akey, k))
+
+
 if __name__ == "__main__":
     unittest.main()

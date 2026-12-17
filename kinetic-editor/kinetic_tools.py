@@ -779,7 +779,7 @@ def tool_ramp(v):
     keys = pick_ramp(v.get("curve") or "slowmo_dip")
     ease, mode = v.get("ease") or "ease_in_out", v.get("mode") or "marked"
     every = max(1, int(v.get("every") or 3))
-    color = (v.get("color") or "Orange").lower()
+    color = (v.get("color") or "Rose").lower()
     base = tl.GetStartFrame()
     sources, index, clips = [], {}, []
     items = _video_items(tl)
@@ -862,7 +862,7 @@ TOOLS = {
     "proxy": ("Proxy Batch", [("out", "Proxy folder", ""), ("width", "Proxy width", "960"),
                               ("codec", "Codec: prores / h264", "prores")], tool_proxy),
     "ramp": ("Speed Ramp Applier", [("mode", "Apply to: marked / nth / all", "marked"),
-                                    ("color", "Marker colour for 'marked'", "Orange"), ("every", "Every Nth clip for 'nth'", "3"),
+                                    ("color", "Marker colour for 'marked'", "Rose"), ("every", "Every Nth clip for 'nth'", "3"),
                                     ("curve", "Curve: " + " / ".join(RAMPS), "slowmo_dip"),
                                     ("ease", "Ease: linear / ease_in / ease_out / ease_in_out / expo", "ease_in_out"),
                                     ("blur", "Motion blur flag (yes/no)", "yes")], tool_ramp),
@@ -872,6 +872,8 @@ CSS = """
 QWidget { background-color: #120a1c; color: #c9a7f5; font-family: Segoe UI; font-size: 12px; }
 QLabel#title { color: #c084fc; font-size: 20px; font-weight: 900; }
 QLineEdit { background-color: #1b1129; border: 1px solid #3b2457; border-radius: 8px; padding: 5px 8px; color: #e9d5ff; }
+QComboBox { background-color: #1b1129; border: 1px solid #3b2457; border-radius: 8px; padding: 4px 8px; color: #e9d5ff; }
+QComboBox QAbstractItemView { background-color: #1b1129; color: #e9d5ff; selection-background-color: #3b2457; }
 QPushButton { background-color: #1b1129; border: 1px solid #a855f7; border-radius: 10px; padding: 9px; color: #e9d5ff; font-weight: bold; }
 """
 
@@ -884,14 +886,106 @@ def _load():
         return {}
 
 
-def _field_rows(ui, fields, saved, cols=2):
-    """Compact form: label above field in a cell, `cols` cells per row, so the window stays short."""
+MARKER_COLORS = ["Blue", "Cyan", "Green", "Yellow", "Red", "Pink", "Purple", "Fuchsia", "Rose", "Lavender", "Sky",
+                 "Mint", "Lemon", "Sand", "Cocoa", "Cream"]
+TRACKS = ("1", "2", "3", "4")
+BPMS = ("auto", "90", "100", "120", "128", "140", "150", "174")
+LENGTHS = ("0.5", "1", "1.5", "2", "3", "1 beat", "2 beats", "4 beats", "1 bar", "2 bars")
+
+# Dropdown choices per tool field. A list is a fixed dropdown; a tuple is a dropdown you can also type into.
+# An item's value is its text before " (" (so "freeze (classic)" gives "freeze"); "(detect)" style items give "".
+# Fields not listed here get yes/no or "Name: a / b / c" dropdowns automatically, or stay as text boxes.
+TOOL_CHOICES = {
+    "beats": {"every": ("1", "2", "4", "8"), "bpm": ("(detect)", "90", "100", "120", "128", "140", "150", "174")},
+    "silence": {"db": ("-30", "-35", "-40", "-45", "-50"), "min": ("0.25", "0.4", "0.6", "1"),
+                "pad": ("0.05", "0.08", "0.15", "0.25")},
+    "fillgaps": {"max": ("(any)", "5", "10", "25", "50")},
+    "dropset": {"drop": ("(auto-detect)",), "lead": ("(learned)", "2", "4", "8"), "after": ("15", "30", "45", "60"),
+                "pre": ("(learned)", "1", "2", "4"), "post": ("(learned)", "0.5", "1", "2"), "perline": ("2", "4", "8"),
+                "golden": ["(style default)", "yes", "no"], "seed": ("(random)",)},
+    "shuffle": {"seed": ("(random)",)},
+    "proxy": {"width": ("960", "1280", "1920")},
+    "ramp": {"color": MARKER_COLORS, "every": ("2", "3", "4", "6")},
+}
+
+
+def choice_value(text):
+    """The value a dropdown item stands for: "freeze (classic)" -> "freeze", "(detect)" -> ""."""
+    t = (text or "").strip()
+    if t.startswith("("):
+        return ""
+    return t.split(" (")[0].strip() if " (" in t else t
+
+
+def _short_label(label):
+    """Label for a fixed dropdown: drop the typed-options hint ("Lines (1 / 2)" -> "Lines")."""
+    label = label.split(":")[0].replace("(yes/no)", "").replace("yes/no", "")
+    if label.rstrip().endswith(")") and " / " in label[label.rfind("("):]:
+        label = label[:label.rfind("(")]
+    return " ".join(label.split())
+
+
+def field_choices(key, label, default, explicit=None):
+    """(items, editable, short label) for a form field, or None for a plain text box."""
+    if explicit is not None:
+        if isinstance(explicit, list):
+            label = _short_label(label)
+        return list(explicit), isinstance(explicit, tuple), label
+    if "yes/no" in label.lower():
+        return ["yes", "no"], False, _short_label(label)
+    if ":" in label:
+        head, tail = label.split(":", 1)
+        toks = [t.strip() for t in tail.split(" / ")]
+        vals = [choice_value(t) for t in toks]
+        if len(toks) > 1 and all(vals) and default in vals and \
+                not any(" or " in t or "N" in t.split() for t in toks):
+            return toks, False, head.strip()
+        if "N beats / N bars" in tail:
+            return list(LENGTHS), True, label
+    if key == "track":
+        return list(TRACKS), True, label
+    if key == "bpm":
+        return list(BPMS), True, label
+    return None
+
+
+def _field_rows(ui, fields, saved, cols=2, prefix="f_", choices=None, combos=None):
+    """Compact form: label above field in a cell, `cols` cells per row, so the window stays short. Fields with
+    choices become dropdowns; their ids go in `combos` ({id: (items, editable, value)}) for _fill_combos."""
     cells = []
     for k, label, default in fields:
+        wid = prefix + k
+        ch = field_choices(k, label, default, (choices or {}).get(k))
+        value = saved.get(k, default)
+        if ch and combos is not None:
+            items, editable, label = ch
+            combos[wid] = (items, editable, value, default)
+            box = ui.ComboBox({"ID": wid, "Editable": editable, "Weight": 0, "MaximumSize": [4000, 26]})
+        else:
+            box = ui.LineEdit({"ID": wid, "Text": value, "Weight": 0, "MaximumSize": [4000, 26]})
         cells.append(ui.VGroup({"Spacing": 0, "Weight": 1}, [
-            ui.Label({"Text": label, "Weight": 0, "MaximumSize": [4000, 18]}),
-            ui.LineEdit({"ID": "f_" + k, "Text": saved.get(k, default), "Weight": 0, "MaximumSize": [4000, 26]})]))
+            ui.Label({"Text": label, "Weight": 0, "MaximumSize": [4000, 18]}), box]))
     return [ui.HGroup({"Spacing": 8, "Weight": 0}, cells[i:i + cols]) for i in range(0, len(cells), cols)]
+
+
+def _fill_combos(items, combos):
+    """Fill the dropdowns and select the saved value (typed in when it isn't one of the items)."""
+    for wid, (opts, editable, value, default) in combos.items():
+        box = items[wid]
+        box.AddItems(opts)
+        vals = [choice_value(o) for o in opts]
+        if value in vals:
+            box.CurrentIndex = vals.index(value)
+        elif editable:
+            box.CurrentText = value
+        else:
+            box.CurrentIndex = vals.index(default) if default in vals else 0
+
+
+def _field_value(items, wid, combos):
+    if wid in combos:
+        return choice_value(items[wid].CurrentText)
+    return items[wid].Text.strip()
 
 
 def _run_dropset_ui():
@@ -904,7 +998,8 @@ def _run_dropset_ui():
     ui = _env["fusion"].UIManager
     disp = _env["bmd"].UIDispatcher(ui)
     fields = [f for f in TOOLS["dropset"][1] if f[0] not in ("song",)]
-    rows = _field_rows(ui, fields, saved)
+    combos = {}
+    rows = _field_rows(ui, fields, saved, choices=TOOL_CHOICES.get("dropset"), combos=combos)
     win = disp.AddWindow({"ID": "kt_dropset", "WindowTitle": "KINETIC - DJ Drop Template", "StyleSheet": CSS,
                           "Geometry": [200, 60, 760, 300 + 25 * len(fields)]}, [
         ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": "DJ DROP TEMPLATE", "Weight": 0}),
@@ -915,6 +1010,7 @@ def _run_dropset_ui():
             ui.Button({"ID": "go", "Text": "BUILD", "Weight": 0}),
             ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
     items = win.GetItems()
+    _fill_combos(items, combos)
     items["style"].AddItems(style_opts)
     items["song"].AddItems(song_opts)
     items["style"].CurrentIndex = min(len(style_opts) - 1, int(saved.get("_style", 0)))
@@ -924,7 +1020,7 @@ def _run_dropset_ui():
         items["about"].Text = ds.STYLES[style_opts[items["style"].CurrentIndex]]["about"]
 
     def go(ev):
-        vals = {k: items["f_" + k].Text.strip() for k, _, _ in fields}
+        vals = {k: _field_value(items, "f_" + k, combos) for k, _, _ in fields}
         si, ci = items["style"].CurrentIndex, items["song"].CurrentIndex
         vals["style"] = style_opts[si]
         vals["song"] = "auto" if ci == 0 else "all" if ci == 1 else songs[ci - 2]
@@ -955,16 +1051,18 @@ def run(key):
     saved = _load().get(key, {})
     ui = _env["fusion"].UIManager
     disp = _env["bmd"].UIDispatcher(ui)
-    rows = _field_rows(ui, fields, saved)
+    combos = {}
+    rows = _field_rows(ui, fields, saved, choices=TOOL_CHOICES.get(key), combos=combos)
     win = disp.AddWindow({"ID": "kt_" + key, "WindowTitle": "KINETIC - " + title, "StyleSheet": CSS,
                           "Geometry": [200, 100, 700, 160 + 30 * len(fields)]}, [
         ui.VGroup({"Spacing": 4}, [ui.Label({"ObjectName": "title", "Text": title.upper(), "Weight": 0})] + rows + [
             ui.Button({"ID": "go", "Text": "RUN", "Weight": 0}),
             ui.Label({"ID": "status", "Text": "", "WordWrap": True, "Weight": 1})])])
     items = win.GetItems()
+    _fill_combos(items, combos)
 
     def go(ev):
-        vals = {k: items["f_" + k].Text.strip() for k, _, _ in fields}
+        vals = {k: _field_value(items, "f_" + k, combos) for k, _, _ in fields}
         data = _load()
         data[key] = vals
         with open(CFG, "w", encoding="utf-8") as f:

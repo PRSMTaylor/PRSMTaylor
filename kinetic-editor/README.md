@@ -72,7 +72,7 @@ Spoken-cue/onset-triggered cuts, OTIO export, xmeml for Premiere ramps, SFX audi
 
 ## Extra Resolve tools
 
-Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **Kinetic - ...**: Beat Markers, Silence Remover, Social Export Pack (Instagram 1080x1350, Reel 1080x1920, 1:1, 16:9), Clip Shuffler, Media Organizer, Proxy Batch, Gap Filler (extend clips into gaps), Speed Ramp Applier (apply to marked clips / every Nth / all). Each opens a small window and never modifies your original timeline (they build a new one).
+Run `python kinetic_tools.py install`, then use Workspace > Scripts > Edit > **Kinetic - ...**: Beat Markers, Silence Remover, Social Export Pack (Instagram 1080x1350, Reel 1080x1920, 1:1, 16:9), Clip Shuffler, Media Organizer, Proxy Batch, Gap Filler (extend clips into gaps), Speed Ramp Applier (apply to clips with a Rose marker (pick another colour in its window), every Nth clip, or all). Each opens a small window and never modifies your original timeline (they build a new one).
 
 
 ## Mac / Linux
@@ -81,7 +81,9 @@ The engine is plain Python (stdlib) and works on macOS. On the Mac: install Pyth
 
 ## Social Suite
 
-**Workspace > Scripts > Edit > Kinetic - Social Suite** opens one window with a tab per area. Pick an action from the drop-down, fill in its fields and press **RUN**. Your settings are remembered. Actions that change grades or clips work on a copy of the timeline by default. Anything that deletes data asks you to type `yes` first.
+**Workspace > Scripts > Edit > Kinetic - Social Suite** opens one window with a tab per area. Pick an action from the drop-down, set its fields and press **RUN**. Your settings are remembered. Actions that change grades or clips work on a copy of the timeline by default. Anything that deletes data asks you to set its Really field to `yes` first.
+
+Options are drop-downs in the Social Suite and in the Edit-page tool windows. Fixed choices such as yes/no, start, motion, views and marker colour are pick-only. Number fields such as BPM, hold, gap, track, length and scope list common values, and you can also type your own, for example a BPM of 126 or a pivot of `0.4,0.6`. Items in brackets, like `(random)` or `(detect)`, mean blank. Only folders, file paths, titles and name patterns are still typed.
 
 | Tab | Actions |
 |---|---|
