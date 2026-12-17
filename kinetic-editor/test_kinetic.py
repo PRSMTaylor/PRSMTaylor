@@ -431,6 +431,21 @@ class SocialSuiteTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ks.parse_length("2 beats", 24)
 
+    def test_loop_seam_ends_on_lead_in(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.seam_slots(100, 110, 2), [(100, 102), (104, 106), (108, 110)])
+        self.assertEqual(ks.seam_slots(100, 109, 2), [(100, 101), (103, 105), (107, 109)])
+        self.assertEqual(ks.seam_slots(100, 110, 2, flicker=False), [(100, 110)])
+        self.assertEqual(ks.seam_slots(110, 110, 2), [])
+
+    def test_mixed_frame_rate_lengths(self):
+        import resolve_compat as rc
+        r = 29.97 / 23.976  # Resolve rounds 4 source frames to 5 timeline frames here
+        self.assertEqual(rc.timeline_frames(4, r), 5)
+        self.assertEqual([rc.timeline_frames(rc.src_frames(k, r), r) for k in (1, 2, 3, 5, 30)], [1, 2, 3, 5, 30])
+        self.assertEqual(rc.timeline_frames(rc.src_frames(4, r), r), 3)  # can't hit 4: never longer
+        self.assertEqual(rc.src_frames(2, 1.0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,30 @@ def _is_video(mpi):
         return False
 
 
+def ratio(tl, mpi):
+    """Timeline fps / clip fps (1.25 for a 23.976 clip on a 29.97 timeline)."""
+    try:
+        t = float(tl.GetSetting("timelineFrameRate"))
+        c = float(mpi.GetClipProperty("FPS") or t)
+        return t / c if t > 0 and c > 0 else 1.0
+    except Exception:  # test doubles / missing settings
+        return 1.0
+
+
+def timeline_frames(src_frames, r):
+    """Timeline length Resolve gives `src_frames` source frames: it rounds down (4 x 1.25 = 5, 3 x 1.25 = 3)."""
+    return int(src_frames * r + 1e-6)
+
+
+def src_frames(tl_frames, r):
+    """Source frames that fill `tl_frames` timeline frames: exact when possible, else the nearest that
+    isn't longer (so pieces never run into the next one); at least 1."""
+    n = max(1, int(tl_frames / r + 1 - 1e-6))
+    while n > 1 and timeline_frames(n, r) > tl_frames:
+        n -= 1
+    return n
+
+
 def end_exclusive(project, pool, infos):
     """True when this Resolve treats endFrame as exclusive. Probed once on a throwaway timeline."""
     global _EXCLUSIVE
@@ -37,8 +61,10 @@ def end_exclusive(project, pool, infos):
         project.SetCurrentTimeline(probe)
         pool.AppendToTimeline([{"mediaPoolItem": mpi, "startFrame": 0, "endFrame": 4, "mediaType": 1}])
         got = [i.GetDuration() for i in probe.GetItemListInTrack("video", 1) or []]
-        if got and got[0] in (4, 5):
-            _EXCLUSIVE = got[0] == 4
+        r = ratio(probe, mpi)
+        ex, inc = timeline_frames(4, r), timeline_frames(5, r)
+        if got and ex != inc and got[0] in (ex, inc):
+            _EXCLUSIVE = got[0] == ex
             print("Resolve endFrame is %s" % ("exclusive: padding every clip by 1 frame" if _EXCLUSIVE else "inclusive"))
     finally:
         pool.DeleteTimelines([probe])

@@ -766,10 +766,11 @@ def _rebuild_range(project, tl, a, b, name):
     return new, len(placed), len(infos), skipped
 
 
-def _cut_range(project, tl, a, b, name):
+def _cut_range(project, tl, a, b, name, in_place=False):
     """Duplicate of `tl` keeping everything (effects, titles, adjustment clips) that touches [a, b)
-    (absolute frames), with In/Out set to the range. Returns (timeline, clips kept)."""
-    new = tl.DuplicateTimeline(kt._unique(project, name))
+    (absolute frames), with In/Out set to the range. Returns (timeline, clips kept).
+    in_place=True trims `tl` itself (already a copy)."""
+    new = tl if in_place else tl.DuplicateTimeline(kt._unique(project, name))
     if not new:
         raise RuntimeError("Could not duplicate the timeline for %s" % name)
     gone, kept = [], 0
@@ -1107,6 +1108,71 @@ def sf_reframe(v):
                         panned += 1
     return "Made '%s' (%dx%d): %d clips Smart Reframed, %d panned to the subject, rest centre-cropped" % (
         dup.GetName(), w, h, smart, panned)
+
+
+def seam_slots(lo, b, every=2, flicker=True):
+    """Spans of [lo, b) that show the lead-in footage at a loop seam, alternating every `every` frames
+    and always ending on it, so the last frame flows into the first. flicker=False = a plain cut at lo."""
+    if b <= lo:
+        return []
+    if not flicker:
+        return [(lo, b)]
+    out, hi = [], b
+    while hi > lo:
+        out.append((max(lo, hi - every), hi))
+        hi -= 2 * every
+    return out[::-1]
+
+
+def sf_loop(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    start = (v.get("start") or "drop").strip().lower()
+    if start.startswith("in"):
+        io = _mark_in_out(tl)
+        if not io:
+            raise RuntimeError("Set an In mark on the timeline first (I key)")
+        a = io[0]
+    else:
+        a = _drop_frame(tl) if start.startswith("drop") else _playhead(tl, fps)
+        if a is None:
+            raise RuntimeError("No DROP marker on this timeline" if start.startswith("drop") else "Could not read the playhead")
+    bars = max(1, int(_num(v, "bars", 8)))
+    bpm_text = (v.get("bpm") or "auto").strip().lower()
+    a, b, bpm, beats = _beat_range(tl, fps, a, bars * 4, None if bpm_text in ("", "auto") else float(bpm_text))
+    if b > tl.GetEndFrame():
+        raise RuntimeError("%d bars from %s runs past the end of the timeline" % (bars, kt._tc(tl, a, fps)))
+    seam = (v.get("seam") or "flicker").strip().lower()
+    base_t = int(_num(v, "track", 1))
+    every = max(1, int(_num(v, "every", 2)))
+    n = int(round(_num(v, "seam_beats", 1) * 60.0 / bpm * fps)) if not seam.startswith("n") else 0
+    slots = seam_slots(b - n, b, every, seam.startswith("f")) if n else []
+    # the lead-in: the footage just before the loop's first frame, so the end runs straight into the start
+    lead = sum(max(0, min(a, i.GetEnd()) - max(a - n, i.GetStart()))
+               for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem())
+    lead_ok = lead >= n
+    if not lead_ok:
+        raise RuntimeError("Not enough footage on track %d before %s for a %d-frame seam; set seam to none "
+                           "or start later" % (base_t, kt._tc(tl, a, fps), n))
+    name = kt._unique(project, "%s LOOP %d bars" % (tl.GetName(), bars))
+    new = tl.DuplicateTimeline(name)
+    if not new:
+        raise RuntimeError("Could not duplicate the timeline")
+    project.SetCurrentTimeline(new)
+    done = total = graded = 0
+    if slots:
+        new_t = _track_above(new, base_t + 1)
+        done, total, graded = _overlay(project, new, base_t, new_t, slots, shift=a - b)
+    new, kept = _cut_range(project, new, a, b, name, in_place=True)
+    _marker(new, b - n if n else b - 1, "Pink", "LOOP SEAM", "lead-in into the first frame", max(1, n))
+    project.SetCurrentTimeline(new)
+    secs = (b - a) / fps
+    limit = "" if secs <= 90 else " Longer than 90s: Reels won't loop it."
+    return ("Built '%s': %d bars at %.1f BPM (%.2fs, %s to %s, In/Out set). Seam: %s%s.%s" % (
+        new.GetName(), bars, bpm, secs, kt._tc(new, a, fps), kt._tc(new, b, fps),
+        "none" if not n else "%s over the last %d frames, %d/%d pieces, grade copied to %d" % (
+            "flicker" if seam.startswith("f") else "cut", n, done, total, graded),
+        "", limit))
 
 
 def sf_hooks(v):
@@ -1587,6 +1653,98 @@ def _song_beats(tl, fps, lo, hi, bpm=None, pad=6.0):
     return got, [song.GetStart() + (w0 + t - src_s) * fps for t in beats]
 
 
+def _overlay(project, tl, src_t, new_t, slots, shift=0, slip=0, look=None):
+    """Copies footage from track `src_t` onto track `new_t` for each (lo, hi) record span.
+    The footage at record frame x comes from timeline frame x + `shift` (0 = the same spot) and `slip` frames later
+    in the source clip (earlier when the clip runs out). Transforms are copied from the source clip, then
+    `look` (punch / rotate / nudge / opacity) is added; the source clip's grade is copied over.
+    Returns (pieces placed, pieces wanted, pieces graded)."""
+    fps = kt._fps(tl)
+    look = look or {}
+    src_items = [i for i in kt._video_items(tl, src_t) if i.GetMediaPoolItem()]
+    infos, owners = [], []
+    for lo, hi in slots:
+        for it in src_items:
+            s, e = it.GetStart() - shift, it.GetEnd() - shift
+            x0, x1 = max(lo, s), min(hi, e)
+            if x1 <= x0:
+                continue
+            mpi = it.GetMediaPoolItem()
+            cf = _cfps(mpi, fps)
+            src0 = kt._src_start(it) + (x0 - s) * cf / fps
+            n = rc.src_frames(x1 - x0, fps / cf)
+            try:
+                frames = int(float(mpi.GetClipProperty("Frames") or 0))
+            except (TypeError, ValueError):
+                frames = 0
+            off = slip * cf / fps
+            if frames and src0 + off + n > frames:
+                off = -off
+            src0 = int(round(max(0.0, src0 + off)))
+            infos.append({"mediaPoolItem": mpi, "startFrame": src0, "endFrame": src0 + n - 1, "mediaType": 1,
+                          "trackIndex": new_t, "recordFrame": x0})
+            owners.append(it)
+    placed = _append(project.GetMediaPool(), tl, infos)
+    by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
+    keys = ("Pan", "Tilt", "ZoomX", "ZoomY", "RotationAngle", "CropLeft", "CropRight", "CropTop", "CropBottom",
+            "FlipX", "FlipY")
+    groups, done = {}, 0
+    for info, src in zip(infos, owners):
+        p = by_pos.get(info["recordFrame"])
+        if not p:
+            continue
+        done += 1
+        cur = {}
+        for k in keys:
+            try:
+                val = src.GetProperty(k)
+                if val is not None:
+                    cur[k] = val
+                    p.SetProperty(k, val)
+            except Exception:
+                pass
+        if "punch" in look:
+            p.SetProperty("ZoomX", float(cur.get("ZoomX", 1.0)) * look["punch"])
+            p.SetProperty("ZoomY", float(cur.get("ZoomY", 1.0)) * look["punch"])
+            p.SetProperty("RotationAngle", float(cur.get("RotationAngle", 0.0)) + look.get("rotate", 0.0))
+            p.SetProperty("Pan", float(cur.get("Pan", 0.0)) + look.get("nudge", 0.0))
+            p.SetProperty("Tilt", float(cur.get("Tilt", 0.0)) - look.get("nudge", 0.0) / 2.0)
+        if "opacity" in look:
+            p.SetProperty("Opacity", look["opacity"])
+        try:
+            p.SetClipColor("Pink")
+        except Exception:
+            pass
+        groups.setdefault(id(src), (src, []))[1].append(p)
+    graded = 0
+    for src, items in groups.values():
+        try:
+            if src.CopyGrades(items):
+                graded += len(items)
+        except Exception:
+            pass
+    return done, len(infos), graded
+
+
+def _beat_range(tl, fps, a, beats_wanted, bpm=None):
+    """Snaps `a` to the nearest beat of the song and returns (a, b, bpm, beat frames) spanning `beats_wanted` beats."""
+    hi = a + int(beats_wanted * 60.0 / 70.0 * fps) + int(2 * fps)
+    got = _song_beats(tl, fps, a, hi, bpm)
+    if got:
+        bpm, beats = got
+    elif bpm:
+        beats = [a + k * 60.0 / bpm * fps for k in range(int(beats_wanted) + 2)]
+    else:
+        raise RuntimeError("No song on the timeline there; type the BPM instead of auto")
+    step = beats[1] - beats[0] if len(beats) > 1 else 60.0 / bpm * fps
+    while beats[0] > a - step:
+        beats.insert(0, beats[0] - step)
+    i = min(range(len(beats)), key=lambda k: abs(beats[k] - a))
+    while len(beats) <= i + beats_wanted:
+        beats.append(beats[-1] + step)
+    return int(round(beats[i])), int(round(beats[i + int(beats_wanted)])), bpm, beats
+
+
 def sf_flicker(v):
     project, tl = kt._need_tl()
     fps = kt._fps(tl)
@@ -1667,81 +1825,21 @@ def sf_flicker(v):
         raise RuntimeError("No second-camera footage on track %d in that range" % b_t)
 
     tl = _maybe_dup(project, tl, v, "flicker")
-    src_items = [i for i in kt._video_items(tl, src_t) if i.GetMediaPoolItem()]
     new_t = _track_above(tl, (base_t if fake else b_t) + 1)
-    pool = project.GetMediaPool()
-    infos, owners = [], []
-    for lo, hi in slots:
-        for it in src_items:
-            s, e = it.GetStart(), it.GetEnd()
-            x0, x1 = max(lo, s), min(hi, e)
-            if x1 <= x0:
-                continue
-            mpi = it.GetMediaPoolItem()
-            cf = _cfps(mpi, fps)
-            src0 = kt._src_start(it) + (x0 - s) * cf / fps
-            n = (x1 - x0) * cf / fps
-            try:
-                total = int(float(mpi.GetClipProperty("Frames") or 0))
-            except (TypeError, ValueError):
-                total = 0
-            off = slip * cf / fps
-            if total and src0 + off + n > total:
-                off = -off
-            src0 = max(0.0, src0 + off)
-            infos.append({"mediaPoolItem": mpi, "startFrame": int(round(src0)),
-                          "endFrame": int(round(src0 + n)) - 1, "mediaType": 1,
-                          "trackIndex": new_t, "recordFrame": x0})
-            owners.append(it)
-    placed = _append(pool, tl, infos)
-    by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
-    keys = ("Pan", "Tilt", "ZoomX", "ZoomY", "RotationAngle", "CropLeft", "CropRight", "CropTop", "CropBottom",
-            "FlipX", "FlipY")
-    groups, done = {}, 0
-    for info, src in zip(infos, owners):
-        p = by_pos.get(info["recordFrame"])
-        if not p:
-            continue
-        done += 1
-        cur = {}
-        for k in keys:
-            try:
-                val = src.GetProperty(k)
-                if val is not None:
-                    cur[k] = val
-                    p.SetProperty(k, val)
-            except Exception:
-                pass
-        if fake:
-            p.SetProperty("ZoomX", float(cur.get("ZoomX", 1.0)) * punch)
-            p.SetProperty("ZoomY", float(cur.get("ZoomY", 1.0)) * punch)
-            p.SetProperty("RotationAngle", float(cur.get("RotationAngle", 0.0)) + rot)
-            p.SetProperty("Pan", float(cur.get("Pan", 0.0)) + nudge)
-            p.SetProperty("Tilt", float(cur.get("Tilt", 0.0)) - nudge / 2.0)
-        if ghost:
-            p.SetProperty("Opacity", opacity)
-        try:
-            p.SetClipColor("Pink")
-        except Exception:
-            pass
-        groups.setdefault(id(src), (src, []))[1].append(p)
-    graded = 0
-    for src, items in groups.values():
-        try:
-            if src.CopyGrades(items):
-                graded += len(items)
-        except Exception:
-            pass
+    look = {"punch": punch, "rotate": rot, "nudge": nudge} if fake else {}
+    if ghost:
+        look["opacity"] = opacity
+    done, total, graded = _overlay(project, tl, src_t, new_t, slots, slip=slip, look=look)
     tempo = " on %s notes at %.1f BPM (%d hits)" % (note, bpm, len(hits)) if sync != "off" else ""
     _marker(tl, a, "Pink", "FLICKER", "%s, every %d fr%s" % ("ghost" if ghost else "cut", every, tempo), b - a)
     secs = (b - a) / fps
-    note = ""
+    warn = ""
     if secs > 1.5 and not ghost:
-        note = " Long flicker (%.1fs): keep it short; fast flicker can bother photosensitive viewers." % secs
+        warn = " Long flicker (%.1fs): keep it short; fast flicker can bother photosensitive viewers." % secs
     return ("%s%s on %s: %d of %d pieces on V%d (%s), %s to %s (%.2fs), grade copied to %d.%s" % (
-        "Ghost angle" if ghost else "Flicker cut", tempo, tl.GetName(), done, len(infos), new_t,
+        "Ghost angle" if ghost else "Flicker cut", tempo, tl.GetName(), done, total, new_t,
         "fake angle %.2fx, %+.1f deg, slip %d fr" % (punch, rot, slip) if fake else "V%d over the 2nd camera on V%d" % (src_t, b_t),
-        kt._tc(tl, a, fps), kt._tc(tl, b, fps), secs, graded, note))
+        kt._tc(tl, a, fps), kt._tc(tl, b, fps), secs, graded, warn))
 
 
 def co_copy(v):
@@ -2141,6 +2239,11 @@ TABS = [
         ("sf_captions", "Auto captions", "Resolve Studio speech-to-text onto a subtitle track, short lines for vertical video.",
          [("language", "Language (auto / english / spanish ...)", "auto"), ("chars", "Characters per line", "20"),
           ("lines", "Lines (1 / 2)", "1"), ("gap", "Gap between captions (frames)", "0")], sf_captions),
+        ("sf_loop", "Seamless loop", "Builds a Reel that loops cleanly: a whole number of bars from DROP (snapped to the beat) so the song restarts on the downbeat, and the last beat flickers into the footage from just before the first frame so the restart is invisible. New timeline, In/Out set.",
+         [("start", "Start: drop / playhead / in", "drop"), ("bars", "Bars (4 beats each)", "8"),
+          ("bpm", "BPM (auto = detect from the song)", "auto"), ("seam", "Seam: flicker / cut / none", "flicker"),
+          ("seam_beats", "Seam length (beats)", "1"), ("every", "Flicker flash (frames)", "2"),
+          ("track", "Main footage track", "1")], sf_loop),
         ("sf_flicker", "Flicker cut", "Alternates two angles every few frames (a strobe / 2-camera flicker), locked to the song's beat: a stutter on each hit, or switching on every 1/8 or 1/16 note. fake = the same clip punched in, tilted and slipped as angle B; track N = a synced 2nd camera already on track N. Builds on a duplicate.",
          [("start", "Start: playhead / in-out / drop", "playhead"),
           ("length", "Length if not in-out: sec / N beats / N bars", "2 beats"),
