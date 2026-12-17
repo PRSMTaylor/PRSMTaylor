@@ -1871,34 +1871,80 @@ def sf_flicker(v):
         kt._tc(tl, a, fps), kt._tc(tl, b, fps), secs, graded, warn))
 
 
-def _fusion_look(item, kind, amount=1.0):
-    """Adds a Fusion comp to `item`: halation (warm glow around highlights), bloom (white glow) or dark
-    (a darker, punchier 'photo' frame). Tweak it on the Fusion page. Returns True when built."""
+def _shutter_block(comp, src, drop=1, smear=1):
+    """Low-shutter-speed look in Fusion: hold every frame for `drop` frames (frame drop / step print) and blend
+    the `smear` frames before each held frame (a long exposure). Pure time remaps (no frame-to-frame state),
+    so any frame renders the same whenever it's asked for. Comp frames are the clip's own frame rate.
+    Returns the last tool."""
+    at = comp.GetAttrs() or {}
+    s0 = int(at.get("COMPN_RenderStart") or 0)
+    g0 = int(min(s0, at.get("COMPN_GlobalStart", s0) or 0))  # handles before the cut: real frames to smear
+    hold = "(floor((time-%d)/%d)*%d+%d)" % (s0, drop, drop, s0) if drop > 1 else "time"
+    out = None
+    for k in range(max(1, smear)):
+        ts = comp.AddTool("TimeStretcher", 1, 2 + k)
+        if not ts:
+            break
+        ts.ConnectInput("Input", src)
+        ts.SourceTime.SetExpression("max(%d, %s-%d)" % (g0, hold, k))
+        try:
+            ts.SetInput("InterpolateBetweenFrames", 0)
+        except Exception:
+            pass
+        if out is None:
+            out = ts
+            continue
+        mg = comp.AddTool("Merge", 2, 2 + k)
+        if not mg:
+            break
+        mg.ConnectInput("Background", out)
+        mg.ConnectInput("Foreground", ts)
+        mg.SetInput("Blend", 1.0 / (k + 1))  # running average: every tap weighs the same
+        out = mg
+    return out or src
+
+
+def _fusion_look(item, kind=None, amount=1.0, drop=1, smear=1):
+    """Adds a Fusion comp to `item`: an optional frame drop / shutter smear, then halation (warm glow around
+    highlights), bloom (white glow) or dark (a darker, punchier 'photo' frame). Tweak it on the Fusion page.
+    Returns True when built."""
+    if not kind and drop <= 1 and smear <= 1:
+        return False
     comp = item.AddFusionComp() if callable(getattr(item, "AddFusionComp", None)) else None
     if not comp:
         return False
     mi, mo = comp.FindTool("MediaIn1"), comp.FindTool("MediaOut1")
     if not (mi and mo):
         return False
+    last = _shutter_block(comp, mi, drop, smear) if drop > 1 or smear > 1 else mi
     if kind == "dark":
         tool, sets = "BrightnessContrast", (("Gain", max(0.05, min(1.0, amount))), ("Contrast", 0.2),
                                             ("Saturation", 0.85))
-    else:
+    elif kind:
         warm = kind == "halation"
         tool, sets = "SoftGlow", (("Threshold", 0.6 if warm else 0.7), ("Gain", (0.9 if warm else 0.7) * amount),
                                   ("XGlowSize", 18 if warm else 12), ("RedScale", 1.0),
                                   ("GreenScale", 0.45 if warm else 1.0), ("BlueScale", 0.25 if warm else 1.0))
-    t = comp.AddTool(tool, 1, 1)
-    if not t:
-        return False
-    for k, val in sets:
-        try:
-            t.SetInput(k, val)
-        except Exception:
-            pass
-    t.Input = mi.Output
-    mo.Input = t.Output
+    if kind:
+        t = comp.AddTool(tool, 3, 1)
+        if not t:
+            return False
+        for k, val in sets:
+            try:
+                t.SetInput(k, val)
+            except Exception:
+                pass
+        t.ConnectInput("Input", last)
+        last = t
+    mo.ConnectInput("Input", last)
     return True
+
+
+def _shutter_args(v, drop_default="1"):
+    drop = max(1, int(_num(v, "drop", float(drop_default))))
+    sm = (v.get("smear") or "match").strip().lower()
+    smear = drop if sm.startswith("m") else max(1, int(float(sm or 1)))
+    return drop, smear
 
 
 def sf_bounce(v):
@@ -1944,6 +1990,7 @@ def sf_bounce(v):
     strength, dark = _num(v, "strength", 1.0), _num(v, "dark", 0.6)
     swap = _yes(v, "swap", "no")
     punch = _num(v, "punch", 1.0)
+    drop, smear = _shutter_args(v)
 
     tl = _maybe_dup(project, tl, v, "bounce")
     new_t = _track_above(tl, base_t + 1)
@@ -1983,13 +2030,15 @@ def sf_bounce(v):
     graded = _dress(fwd) + _dress(back, {"punch": punch, "rotate": 0.0, "nudge": 0.0} if punch != 1.0 else None)
     glow_set, dark_set = (back, fwd) if swap else (fwd, back)
     looked = 0
-    for p, _ in glow_set if glow else []:
-        looked += _fusion_look(p, glow, strength)
-    for p, _ in dark_set if dark < 1.0 else []:
-        looked += _fusion_look(p, "dark", dark)
+    for p, _ in glow_set:
+        looked += _fusion_look(p, glow, strength, drop, smear)
+    for p, _ in dark_set:
+        looked += _fusion_look(p, "dark" if dark < 1.0 else None, dark, drop, smear)
     _marker(tl, a, "Pink", "BOUNCE", "%s, %s" % (how, "advancing" if advance else "holding"), b - a)
     secs = (b - a) / fps
     note = ""
+    if drop > 1 or smear > 1:
+        note += " Frame drop: each frame held %d, %d frames smeared." % (drop, smear)
     if flipped < len(back):
         note += " Only %d of %d pieces reversed (needs Resolve 21's scripting SetSpeed)." % (flipped, len(back))
     if secs > 3:
@@ -1999,6 +2048,44 @@ def sf_bounce(v):
                 how, tl.GetName(), len(fwd) + len(back), len(infos), new_t, flipped, kt._tc(tl, a, fps),
                 kt._tc(tl, b, fps), secs, glow or "no glow", "reversed" if swap else "forward",
                 "forward" if swap else "reversed", looked, graded, note))
+
+
+def sf_shutter(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    start = (v.get("start") or "playhead").strip().lower()
+    len_text = (v.get("length") or "1").strip()
+    in_out = _mark_in_out(tl) if start.startswith("in") else None
+    if start.startswith("in") and not in_out:
+        raise RuntimeError("Set In and Out marks on the timeline first (I / O keys)")
+    if in_out:
+        a, b = in_out
+    else:
+        a = _drop_frame(tl) if start.startswith("drop") else _playhead(tl, fps)
+        if a is None:
+            raise RuntimeError("No DROP marker on this timeline" if start.startswith("drop") else "Could not read the playhead")
+        bpm = None
+        if any(u in len_text.lower() for u in ("beat", "bar")):
+            bpm_text = (v.get("bpm") or "auto").strip().lower()
+            a, _, bpm, _ = _beat_range(tl, fps, a, 1, None if bpm_text in ("", "auto") else float(bpm_text))
+        b = a + parse_length(len_text, fps, bpm)
+    drop, smear = _shutter_args(v, "3")
+    if drop <= 1 and smear <= 1:
+        raise RuntimeError("Set the frame drop above 1 and/or the smear above 1")
+    base_t = int(_num(v, "track", 1))
+    if not any(i.GetStart() < b and i.GetEnd() > a for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem()):
+        raise RuntimeError("No footage on track %d between %s and %s" % (base_t, kt._tc(tl, a, fps), kt._tc(tl, b, fps)))
+    tl = _maybe_dup(project, tl, v, "shutter")
+    new_t = _track_above(tl, base_t + 1)
+    done, total, graded = _overlay(project, tl, base_t, new_t, [(a, b)])
+    pieces = [p for p in kt._video_items(tl, new_t) if p.GetStart() < b and p.GetEnd() > a]
+    built = sum(_fusion_look(p, None, 1.0, drop, smear) for p in pieces)
+    cf = _cfps(pieces[0].GetMediaPoolItem(), fps) if pieces else fps
+    _marker(tl, a, "Pink", "SHUTTER", "hold %d, smear %d" % (drop, smear), b - a)
+    return ("Frame drop on %s: %s to %s (%.2fs) on V%d, each frame held %d (~%.0f fps look), %d frames smeared "
+            "into each (%d Fusion comps on %d of %d pieces; grade copied to %d). Tweak the TimeStretchers / "
+            "Merges on the Fusion page." % (tl.GetName(), kt._tc(tl, a, fps), kt._tc(tl, b, fps), (b - a) / fps,
+                                            new_t, drop, cf / drop, smear, built, done, total, graded))
 
 
 def co_copy(v):
@@ -2422,8 +2509,17 @@ TABS = [
           ("travel", "Travel: hold (same moment) / advance (creeps forward)", "hold"),
           ("glow", "Glow: halation / bloom / none", "halation"), ("strength", "Glow strength (x)", "1.0"),
           ("dark", "Dark frame gain (0.3-1, 1 = off)", "0.6"), ("swap", "Swap looks (glow on reversed) yes/no", "no"),
-          ("punch", "Reversed: punch-in (x, 1 = none)", "1.0"), ("track", "Main footage track", "1"),
-          ("dup", "Work on a duplicate (yes/no)", "yes")], sf_bounce),
+          ("punch", "Reversed: punch-in (x, 1 = none)", "1.0"),
+          ("drop", "Frame drop: hold each frame N (1 = off)", "1"),
+          ("smear", "Shutter smear: frames blended (match = drop, 1 = crisp)", "match"),
+          ("track", "Main footage track", "1"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_bounce),
+        ("sf_shutter", "Frame drop / shutter drag", "Low-shutter-speed look: holds every frame for N frames (choppy, step-printed motion) and smears the frames before each one into it like a long exposure. Fusion comp on a copy of the range, on its own track. smear 1 = crisp frame drop only.",
+         [("start", "Start: playhead / in-out / drop", "playhead"),
+          ("length", "Length if not in-out: sec / N beats / N bars", "1"),
+          ("bpm", "BPM for beats (auto = detect)", "auto"),
+          ("drop", "Hold each frame N (2-6)", "3"),
+          ("smear", "Smear: frames blended (match = drop, 1 = crisp)", "match"),
+          ("track", "Main footage track", "1"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_shutter),
     ]),
     ("Long form", [
         ("yt_chapters", "YouTube chapters", "Writes the chapter list for your YouTube description. Uses your %s markers (or any named markers); with none, finds the sections in the music and marks them so you can rename them." % CHAPTER_COLOR,
