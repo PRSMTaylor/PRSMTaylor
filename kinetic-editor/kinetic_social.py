@@ -411,6 +411,31 @@ def parse_length(text, fps, bpm=None):
         n *= (4 if unit.startswith("bar") else 1) * 60.0 / bpm
     return max(1, int(round(n * fps)))
 
+def bounce_slots(a, b, step, advance=0):
+    """Boomerang pieces over [a, b): forward, the same piece reversed, forward... each `step` frames (float ok).
+    Returns [(lo, hi, src, reverse)] where src = the timeline frame (on the original edit) where the piece's
+    footage starts. A reversed piece plays its forward partner's footage backwards, ending where it began.
+    advance = how many pieces the footage moves on per bounce (0 = hold the same moment)."""
+    edges, k = [], 0
+    while True:
+        e = a + int(round(k * step))
+        if e >= b:
+            break
+        if not edges or e > edges[-1]:
+            edges.append(e)
+        k += 1
+    edges.append(b)
+    out, fl = [], 0
+    for i, (lo, hi) in enumerate(zip(edges, edges[1:])):
+        org = a + int(round((i // 2) * advance * step))
+        if i % 2 == 0:
+            fl = hi - lo
+            out.append((lo, hi, org, False))
+        else:
+            out.append((lo, hi, org + fl - (hi - lo), True))
+    return out
+
+
 def cdl_slope(ref, cur, lo=0.6, hi=1.6):
     """Per-channel CDL slope that moves `cur` mean RGB (0..1) onto `ref` (white balance + exposure)."""
     return tuple(round(max(lo, min(hi, r / max(c, 1e-3))), 4) for r, c in zip(ref, cur))
@@ -1686,14 +1711,18 @@ def _overlay(project, tl, src_t, new_t, slots, shift=0, slip=0, look=None):
             owners.append(it)
     placed = _append(project.GetMediaPool(), tl, infos)
     by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
+    pairs = [(by_pos[i["recordFrame"]], src) for i, src in zip(infos, owners) if i["recordFrame"] in by_pos]
+    return len(pairs), len(infos), _dress(pairs, look)
+
+
+def _dress(pairs, look=None):
+    """For each (new piece, source clip): copy the source's transform, add `look` (punch / rotate / nudge /
+    opacity), colour the piece pink and copy the source's grade over. Returns how many were graded."""
+    look = look or {}
     keys = ("Pan", "Tilt", "ZoomX", "ZoomY", "RotationAngle", "CropLeft", "CropRight", "CropTop", "CropBottom",
             "FlipX", "FlipY")
-    groups, done = {}, 0
-    for info, src in zip(infos, owners):
-        p = by_pos.get(info["recordFrame"])
-        if not p:
-            continue
-        done += 1
+    groups = {}
+    for p, src in pairs:
         cur = {}
         for k in keys:
             try:
@@ -1723,7 +1752,7 @@ def _overlay(project, tl, src_t, new_t, slots, shift=0, slip=0, look=None):
                 graded += len(items)
         except Exception:
             pass
-    return done, len(infos), graded
+    return graded
 
 
 def _beat_range(tl, fps, a, beats_wanted, bpm=None):
@@ -1840,6 +1869,136 @@ def sf_flicker(v):
         "Ghost angle" if ghost else "Flicker cut", tempo, tl.GetName(), done, total, new_t,
         "fake angle %.2fx, %+.1f deg, slip %d fr" % (punch, rot, slip) if fake else "V%d over the 2nd camera on V%d" % (src_t, b_t),
         kt._tc(tl, a, fps), kt._tc(tl, b, fps), secs, graded, warn))
+
+
+def _fusion_look(item, kind, amount=1.0):
+    """Adds a Fusion comp to `item`: halation (warm glow around highlights), bloom (white glow) or dark
+    (a darker, punchier 'photo' frame). Tweak it on the Fusion page. Returns True when built."""
+    comp = item.AddFusionComp() if callable(getattr(item, "AddFusionComp", None)) else None
+    if not comp:
+        return False
+    mi, mo = comp.FindTool("MediaIn1"), comp.FindTool("MediaOut1")
+    if not (mi and mo):
+        return False
+    if kind == "dark":
+        tool, sets = "BrightnessContrast", (("Gain", max(0.05, min(1.0, amount))), ("Contrast", 0.2),
+                                            ("Saturation", 0.85))
+    else:
+        warm = kind == "halation"
+        tool, sets = "SoftGlow", (("Threshold", 0.6 if warm else 0.7), ("Gain", (0.9 if warm else 0.7) * amount),
+                                  ("XGlowSize", 18 if warm else 12), ("RedScale", 1.0),
+                                  ("GreenScale", 0.45 if warm else 1.0), ("BlueScale", 0.25 if warm else 1.0))
+    t = comp.AddTool(tool, 1, 1)
+    if not t:
+        return False
+    for k, val in sets:
+        try:
+            t.SetInput(k, val)
+        except Exception:
+            pass
+    t.Input = mi.Output
+    mo.Input = t.Output
+    return True
+
+
+def sf_bounce(v):
+    project, tl = kt._need_tl()
+    fps = kt._fps(tl)
+    start = (v.get("start") or "playhead").strip().lower()
+    in_out = None
+    if start.startswith("in"):
+        in_out = _mark_in_out(tl)
+        if not in_out:
+            raise RuntimeError("Set In and Out marks on the timeline first (I / O keys)")
+        a = in_out[0]
+    else:
+        a = _drop_frame(tl) if start.startswith("drop") else _playhead(tl, fps)
+        if a is None:
+            raise RuntimeError("No DROP marker on this timeline" if start.startswith("drop") else "Could not read the playhead")
+    piece = (v.get("piece") or "0.2").strip().lower()
+    len_text = (v.get("length") or "1.6").strip()
+    bpm_text = (v.get("bpm") or "auto").strip().lower()
+    bpm = None if bpm_text in ("", "auto") else float(bpm_text)
+    if piece in NOTE_DIV or any(u in len_text.lower() for u in ("beat", "bar")):
+        snapped, _, bpm, _ = _beat_range(tl, fps, a, 1, bpm)
+        if not in_out:
+            a = snapped  # start on the beat
+    if piece in NOTE_DIV:
+        step = 60.0 / bpm * fps / NOTE_DIV[piece]
+        how = "%s notes at %.1f BPM" % (piece, bpm)
+    else:
+        try:
+            step = float(piece.split()[0]) * fps
+        except ValueError:
+            raise RuntimeError("Piece must be seconds (0.2) or a note: %s" % " / ".join(NOTE_DIV))
+        how = "%.2fs pieces" % (step / fps)
+    if step < 2:
+        raise RuntimeError("Pieces that short (%.1f frames) won't read; use 0.1s or longer" % step)
+    b = in_out[1] if in_out else a + parse_length(len_text, fps, bpm)
+    base_t = int(_num(v, "track", 1))
+    if not any(i.GetStart() <= a < i.GetEnd() for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem()):
+        raise RuntimeError("No footage on track %d at %s" % (base_t, kt._tc(tl, a, fps)))
+    advance = (v.get("travel") or "hold").strip().lower().startswith("adv")
+    glow = (v.get("glow") or "halation").strip().lower()
+    glow = glow if glow in ("halation", "bloom") else None
+    strength, dark = _num(v, "strength", 1.0), _num(v, "dark", 0.6)
+    swap = _yes(v, "swap", "no")
+    punch = _num(v, "punch", 1.0)
+
+    tl = _maybe_dup(project, tl, v, "bounce")
+    new_t = _track_above(tl, base_t + 1)
+    slots = bounce_slots(a, b, step, 1 if advance else 0)
+    src_items = [i for i in kt._video_items(tl, base_t) if i.GetMediaPoolItem()]
+    infos, owners = [], []
+    for lo, hi, f, rev in slots:
+        it = next((i for i in src_items if i.GetStart() <= f < i.GetEnd()), None) \
+            or min(src_items, key=lambda i: min(abs(i.GetStart() - f), abs(i.GetEnd() - 1 - f)))
+        mpi = it.GetMediaPoolItem()
+        cf = _cfps(mpi, fps)
+        n = rc.src_frames(hi - lo, fps / cf)
+        src0 = kt._src_start(it) + (f - it.GetStart()) * cf / fps
+        try:
+            frames = int(float(mpi.GetClipProperty("Frames") or 0))
+        except (TypeError, ValueError):
+            frames = 0
+        if frames:
+            src0 = min(src0, frames - n)
+        src0 = int(round(max(0.0, src0)))
+        infos.append({"mediaPoolItem": mpi, "startFrame": src0, "endFrame": src0 + n - 1, "mediaType": 1,
+                      "trackIndex": new_t, "recordFrame": lo})
+        owners.append((it, rev))
+    placed = _append(project.GetMediaPool(), tl, infos)
+    by_pos = {p.GetStart(): p for p in placed if p.GetTrackTypeAndIndex() == ["video", new_t]}
+    fwd, back, flipped = [], [], 0
+    for info, (src, rev) in zip(infos, owners):
+        p = by_pos.get(info["recordFrame"])
+        if not p:
+            continue
+        if rev:
+            try:
+                flipped += bool(p.SetSpeed({"Percentage": -100}))
+            except Exception:
+                pass
+        (back if rev else fwd).append((p, src))
+    graded = _dress(fwd) + _dress(back, {"punch": punch, "rotate": 0.0, "nudge": 0.0} if punch != 1.0 else None)
+    glow_set, dark_set = (back, fwd) if swap else (fwd, back)
+    looked = 0
+    for p, _ in glow_set if glow else []:
+        looked += _fusion_look(p, glow, strength)
+    for p, _ in dark_set if dark < 1.0 else []:
+        looked += _fusion_look(p, "dark", dark)
+    _marker(tl, a, "Pink", "BOUNCE", "%s, %s" % (how, "advancing" if advance else "holding"), b - a)
+    secs = (b - a) / fps
+    note = ""
+    if flipped < len(back):
+        note += " Only %d of %d pieces reversed (needs Resolve 21's scripting SetSpeed)." % (flipped, len(back))
+    if secs > 3:
+        note += " Long bounce (%.1fs): it reads best on a short hit." % secs
+    return ("Bounce stutter (%s) on %s: %d of %d pieces on V%d, %d reversed, %s to %s (%.2fs). "
+            "Looks: %s on %s pieces, dark on %s (%d Fusion comps, tweak on the Fusion page); grade copied to %d.%s" % (
+                how, tl.GetName(), len(fwd) + len(back), len(infos), new_t, flipped, kt._tc(tl, a, fps),
+                kt._tc(tl, b, fps), secs, glow or "no glow", "reversed" if swap else "forward",
+                "forward" if swap else "reversed", looked, graded, note))
 
 
 def co_copy(v):
@@ -2255,6 +2414,16 @@ TABS = [
           ("punch", "Fake: punch-in (x)", "1.08"), ("rotate", "Fake: rotate (deg)", "1.5"),
           ("nudge", "Fake: nudge (px)", "20"), ("slip", "Fake: slip (frames)", "2"),
           ("opacity", "Ghost opacity (%)", "45"), ("dup", "Work on a duplicate (yes/no)", "yes")], sf_flicker),
+        ("sf_bounce", "Bounce stutter", "Boomerang stutter: cuts the clip into short pieces (~0.2s) and plays each one forward, then the same piece reversed, over and over, so it reads like two cameras. Forward pieces get a halation / bloom glow, reversed ones go darker like a photo flash frame (Fusion comps you can tweak). A note value (1/8) locks the pieces to the beat. Builds on a duplicate.",
+         [("start", "Start: playhead / in-out / drop", "playhead"),
+          ("length", "Length if not in-out: sec / N beats / N bars", "1.6"),
+          ("piece", "Piece: seconds (0.2) or note 1/4 / 1/8 / 1/16", "0.2"),
+          ("bpm", "BPM for notes / beats (auto = detect)", "auto"),
+          ("travel", "Travel: hold (same moment) / advance (creeps forward)", "hold"),
+          ("glow", "Glow: halation / bloom / none", "halation"), ("strength", "Glow strength (x)", "1.0"),
+          ("dark", "Dark frame gain (0.3-1, 1 = off)", "0.6"), ("swap", "Swap looks (glow on reversed) yes/no", "no"),
+          ("punch", "Reversed: punch-in (x, 1 = none)", "1.0"), ("track", "Main footage track", "1"),
+          ("dup", "Work on a duplicate (yes/no)", "yes")], sf_bounce),
     ]),
     ("Long form", [
         ("yt_chapters", "YouTube chapters", "Writes the chapter list for your YouTube description. Uses your %s markers (or any named markers); with none, finds the sections in the music and marks them so you can rename them." % CHAPTER_COLOR,

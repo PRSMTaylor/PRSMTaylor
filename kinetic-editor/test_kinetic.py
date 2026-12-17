@@ -446,6 +446,15 @@ class SocialSuiteTest(unittest.TestCase):
         self.assertEqual(rc.timeline_frames(rc.src_frames(4, r), r), 3)  # can't hit 4: never longer
         self.assertEqual(rc.src_frames(2, 1.0), 2)
 
+    def test_bounce_slots(self):
+        import kinetic_social as ks
+        self.assertEqual(ks.bounce_slots(0, 24, 6), [(0, 6, 0, False), (6, 12, 0, True),
+                                                      (12, 18, 0, False), (18, 24, 0, True)])
+        adv = ks.bounce_slots(100, 120, 6, advance=1)
+        self.assertEqual(adv[2:], [(112, 118, 106, False), (118, 120, 110, True)])  # short last one ends where it began
+        edges = [s[0] for s in ks.bounce_slots(0, 60, 6.2)]
+        self.assertEqual(edges[:4], [0, 6, 12, 19])  # beat-locked float step doesn't drift
+
 
 if __name__ == "__main__":
     unittest.main()
