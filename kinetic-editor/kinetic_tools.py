@@ -949,6 +949,23 @@ def field_choices(key, label, default, explicit=None):
     return None
 
 
+def guard_dispatch(disp):
+    """Resolve's UI event queue can hand a window's RunLoop events from other script windows (one left open, or
+    already closed), and its Dispatch raises KeyError 'On' for a window it doesn't own. Skip those events."""
+    orig = disp.Dispatch
+
+    def dispatch(ev):
+        try:
+            if ev and "window" in ev and ev["window"] not in disp._data:
+                return None
+        except Exception:
+            pass
+        return orig(ev)
+
+    disp.__dict__["Dispatch"] = dispatch
+    return disp
+
+
 def _field_rows(ui, fields, saved, cols=2, prefix="f_", choices=None, combos=None):
     """Compact form: label above field in a cell, `cols` cells per row, so the window stays short. Fields with
     choices become dropdowns; their ids go in `combos` ({id: (items, editable, value)}) for _fill_combos."""
@@ -996,7 +1013,7 @@ def _run_dropset_ui():
     song_opts = ["Auto-detect from apartment clips", "All songs (one timeline each)"] + [os.path.basename(x) for x in songs]
     style_opts = list(ds.STYLES)
     ui = _env["fusion"].UIManager
-    disp = _env["bmd"].UIDispatcher(ui)
+    disp = guard_dispatch(_env["bmd"].UIDispatcher(ui))
     fields = [f for f in TOOLS["dropset"][1] if f[0] not in ("song",)]
     combos = {}
     rows = _field_rows(ui, fields, saved, choices=TOOL_CHOICES.get("dropset"), combos=combos)
@@ -1050,7 +1067,7 @@ def run(key):
     title, fields, fn = TOOLS[key]
     saved = _load().get(key, {})
     ui = _env["fusion"].UIManager
-    disp = _env["bmd"].UIDispatcher(ui)
+    disp = guard_dispatch(_env["bmd"].UIDispatcher(ui))
     combos = {}
     rows = _field_rows(ui, fields, saved, choices=TOOL_CHOICES.get(key), combos=combos)
     win = disp.AddWindow({"ID": "kt_" + key, "WindowTitle": "KINETIC - " + title, "StyleSheet": CSS,

@@ -2960,7 +2960,7 @@ def _rows(ui, akey, fields, saved, combos, cols=2):
 
 def run_suite():
     ui = kt._env["fusion"].UIManager
-    disp = kt._env["bmd"].UIDispatcher(ui)
+    disp = kt.guard_dispatch(kt._env["bmd"].UIDispatcher(ui))
     saved = kt._load().get("social", {})
     if not (saved.get("th_build") or {}).get("stills"):
         saved.setdefault("th_build", {})["stills"] = os.path.join(OUT, "thumbnails")

@@ -222,7 +222,8 @@ def main():
     cfg = load_cfg()
     state = {"tab": "all", "last": None, "q": ""}
     ui = fusion.UIManager  # noqa: F821  (injected by Resolve)
-    disp = bmd.UIDispatcher(ui)  # noqa: F821
+    import kinetic_tools
+    disp = kinetic_tools.guard_dispatch(bmd.UIDispatcher(ui))  # noqa: F821
 
     def label(s):
         return ("%s %s   -   %s" % ("*" if s in cfg["favs"] else " ", s.upper().replace("_", " "),
